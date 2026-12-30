@@ -3,10 +3,10 @@
 -- Existing data is preserved across container recreations; nothing is dropped.
 -- Tables are created with IF NOT EXISTS so re-running is harmless.
 
-CREATE DATABASE IF NOT EXISTS smart_invoice_system
+CREATE DATABASE IF NOT EXISTS uccdesk
   CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
 
-USE smart_invoice_system;
+USE uccdesk;
 
 CREATE TABLE IF NOT EXISTS tbl_user (
   id INT AUTO_INCREMENT PRIMARY KEY,
@@ -41,7 +41,7 @@ CREATE TABLE IF NOT EXISTS tbl_ucc_number (
   dnd_status VARCHAR(100),
   dnd_activation_time VARCHAR(100),
   voc TEXT,
-  status VARCHAR(50) NOT NULL DEFAULT 'pending',
+  status VARCHAR(50) NOT NULL DEFAULT 'not_updated',
   FOREIGN KEY (ucc_file_id) REFERENCES tbl_ucc_data(id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 

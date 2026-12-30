@@ -220,6 +220,97 @@ docker compose up -d --build
 
 Existing MySQL data and uploads are preserved (named volumes are not removed).
 
+## Daily UCC webhook processing
+
+The backend now processes `tbl_ucc_number` rows whose `status = 'not_updated'`
+every day at **22:00 Asia/Kolkata**, independent of the host timezone. It runs
+inside the existing backend container (no separate worker, no new public port).
+
+### Schedule and overlap prevention
+- Schedule: `0 22 * * *` in `Asia/Kolkata` (via `node-cron`).
+- `noOverlap: true` skips a scheduled run if a previous run is still active.
+- A MySQL named lock (`GET_LOCK`) serializes execution across backend
+  instances, so two containers never process the same record.
+
+### Batch and retry behaviour (tunable via `.env`)
+| Variable | Default | Meaning |
+|---|---|---|
+| `WEBHOOK_BATCH_SIZE` | `100` | Rows claimed per transaction (`FOR UPDATE SKIP LOCKED`). |
+| `WEBHOOK_CONCURRENCY` | `2` | Concurrent webhook calls within a batch. |
+| `WEBHOOK_TIMEOUT_MS` | `15000` | Per webhook request timeout. |
+| `WEBHOOK_MAX_RETRIES` | `2` | Retries per webhook request on failure/timeout. |
+| `WEBHOOK_RETRY_DELAY_MS` | `500` | Delay between retries. |
+| `WEBHOOK_REQUEST_DELAY_MS` | `250` | Delay between webhook URLs for the same number. |
+
+Rows are claimed in batches of 100 with `ORDER BY id ... FOR UPDATE SKIP LOCKED`
+and fenced by `processing_job_id`, so the entire dataset is never loaded into
+memory and a crashed run leaves `in_progress` rows to be recovered on the next
+start.
+
+### Webhook handling
+- URLs are read from `tbl_ucc_webhook` at the start of every execution. If the
+  table is empty, the job logs and exits without changing any statuses (no
+  hardcoded example URL is ever used).
+- Each eligible number is POSTed as `{ "number", "uccDate" }` with
+  `Content-Type: application/json` to **every** configured webhook URL.
+- `ucc_date` (VARCHAR) is normalized to exactly `DD-MM-YYYY HH:mm:ss` with no
+  timezone conversion; invalid dates are logged, not sent, and left retryable.
+- One or more records → inserted into `tbl_ucc_report` (`status='resolved'`),
+  source marked `status='updated'`.
+- All webhooks succeed with zero records → exactly one report row with NULL
+  response columns (`status='not_resolved'`), source marked `status='not_found'`.
+- Any webhook failure → number is **not** marked `not_found`; it stays
+  `not_updated`/`in_progress` for retry. Successful results from the run are
+  preserved and deduplicated on retry via a `dedupe_key` unique constraint.
+
+### Schema migration (additive, safe)
+A startup migration (`services/schemaMigration.js`) runs on every backend boot
+and only adds:
+- table `tbl_ucc_processing_job` (durable job log),
+- columns `processing_job_id`, `processing_started_at` on `tbl_ucc_number`,
+- column `dedupe_key` (unique) on `tbl_ucc_report`,
+- the `tbl_ucc_number.status` default → `not_updated` (fresh installs via
+  `init.sql`; existing deployments via the migration).
+
+Nothing is dropped, no existing rows are modified, and `tbl_ucc_number.status`
+keeps accepting `pending` values already in the table.
+
+`deployment/init.sql` was updated so fresh installations default
+`tbl_ucc_number.status` to `not_updated`.
+
+### Manual trigger (super admin only)
+`POST /api/ucc/processing/run` — authenticated, restricted to `super_admin`
+(reuses `authMiddleware` + `requireSuperAdmin`). Returns `job_id` + `status`,
+rejects with 409 while a job is running, runs non-blocking, and never returns
+webhook URLs or secrets.
+
+### Logs
+Each job logs job ID, start/completion time, selected count, resolved count,
+not_found count, failed/deferred count, report rows inserted, webhook
+failures/timeouts, invalid date count, and batch progress. No passwords or
+sensitive webhook response data are logged.
+
+### Deploying the new feature
+The backend image now includes the new `node-cron` dependency, so the backend
+image must be rebuilt before the scheduler runs:
+
+```bash
+# Approach A (prebuilt images, recommended)
+cd /path/to/Ucc_Desk
+docker compose -f deployment/docker-compose.yml build backend
+docker save -o uccdesk-images.tar uccdesk/backend:latest uccdesk/frontend:latest
+# transfer uccdesk-images.tar to the server, then:
+docker load -i uccdesk-images.tar
+docker compose up -d   # recreate backend to pick up the new image
+
+# Approach B (source on server)
+cd /opt/uccdesk/deployment
+docker compose up -d --build backend
+```
+
+The migration runs automatically on backend startup; no manual SQL is needed.
+Do **not** run `docker compose down -v` (that deletes MySQL data).
+
 ## Troubleshooting
 
 ```bash
