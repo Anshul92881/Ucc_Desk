@@ -11,6 +11,9 @@ const pool = mysql.createPool({
   database: process.env.DB_NAME,
   waitForConnections: true,
   connectionLimit: 10,
+  // MySQL 8.4 uses caching_sha2_password; backend talks to MySQL only over
+  // the private Docker network, so retrieving the RSA key is acceptable.
+  allowPublicKeyRetrieval: true,
 });
 
 module.exports = pool;
