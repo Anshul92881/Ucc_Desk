@@ -21,6 +21,7 @@ const { getProfile } = require("./controller/authController");
 // Import services
 const { migrateSchema } = require("./services/schemaMigration");
 const { createWebhookJobRunner } = require("./services/uccWebhookJobRunner");
+const { loadWebhookSchedulerConfig } = require("./config/webhookProcessing");
 const {
   startWebhookScheduler,
 } = require("./services/uccWebhookScheduler");
@@ -79,11 +80,16 @@ let webhookRunner = null;
 let shuttingDown = false;
 
 async function start() {
+  const schedulerConfig = loadWebhookSchedulerConfig();
+
   await migrateSchema(pool);
 
   webhookRunner = createWebhookJobRunner({ pool });
   app.locals.webhookRunner = webhookRunner;
-  schedulerTask = startWebhookScheduler({ runner: webhookRunner });
+  schedulerTask = startWebhookScheduler({
+    runner: webhookRunner,
+    config: schedulerConfig,
+  });
 
   server = app.listen(PORT, () => {
     console.log(`Server running on http://localhost:${PORT}`);

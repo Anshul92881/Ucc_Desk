@@ -67,6 +67,9 @@ services:
       DB_PASSWORD: ${DB_PASSWORD}
       DB_NAME: ${DB_NAME}
       JWT_SECRET: ${JWT_SECRET}
+      WEBHOOK_SCHEDULER_ENABLED: "${WEBHOOK_SCHEDULER_ENABLED:-true}"
+      WEBHOOK_SCHEDULE_CRON: "${WEBHOOK_SCHEDULE_CRON:-0 22 * * *}"
+      WEBHOOK_SCHEDULE_TIMEZONE: "${WEBHOOK_SCHEDULE_TIMEZONE:-Asia/Kolkata}"
     volumes:
       # Persistent file uploads (Excel files stored by Multer).
       - uploads:/app/uploads

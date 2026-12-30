@@ -1,19 +1,53 @@
 const cron = require("node-cron");
 
+const {
+  DEFAULT_SCHEDULE_CRON,
+  DEFAULT_SCHEDULE_TIMEZONE,
+  loadWebhookSchedulerConfig,
+  validateWebhookSchedulerConfig,
+} = require("../config/webhookProcessing");
 const { logEvent } = require("../utils/logEvent");
 
-// Daily at 10:00 PM India Standard Time, independent of host timezone.
-const SCHEDULE_EXPRESSION = "0 22 * * *";
-const SCHEDULE_TIMEZONE = "Asia/Kolkata";
+// Backwards-compatible names for the default schedule.
+const SCHEDULE_EXPRESSION = DEFAULT_SCHEDULE_CRON;
+const SCHEDULE_TIMEZONE = DEFAULT_SCHEDULE_TIMEZONE;
 const SCHEDULE_NAME = "ucc-webhook-daily";
 
-function startWebhookScheduler({ runner, logger = console }) {
-  if (!cron.validate(SCHEDULE_EXPRESSION)) {
-    throw new Error("Invalid UCC webhook schedule expression");
+function findRegisteredScheduler() {
+  for (const task of cron.getTasks().values()) {
+    if (task.name === SCHEDULE_NAME) return task;
+  }
+
+  return null;
+}
+
+function startWebhookScheduler({
+  runner,
+  logger = console,
+  config = loadWebhookSchedulerConfig(),
+} = {}) {
+  const { schedulerEnabled, scheduleCron, scheduleTimezone } =
+    validateWebhookSchedulerConfig(config);
+
+  if (!schedulerEnabled) {
+    logEvent(logger, "info", "[ucc-webhook] scheduler disabled", {
+      schedule: scheduleCron,
+      timezone: scheduleTimezone,
+    });
+    return null;
+  }
+
+  const existingTask = findRegisteredScheduler();
+  if (existingTask) {
+    logEvent(logger, "warn", "[ucc-webhook] scheduler already registered", {
+      schedule: scheduleCron,
+      timezone: scheduleTimezone,
+    });
+    return existingTask;
   }
 
   const task = cron.schedule(
-    SCHEDULE_EXPRESSION,
+    scheduleCron,
     async () => {
       try {
         const result = await runner.startJob({
@@ -39,7 +73,7 @@ function startWebhookScheduler({ runner, logger = console }) {
       }
     },
     {
-      timezone: SCHEDULE_TIMEZONE,
+      timezone: scheduleTimezone,
       name: SCHEDULE_NAME,
       noOverlap: true,
     },
@@ -48,8 +82,8 @@ function startWebhookScheduler({ runner, logger = console }) {
   const nextRun = typeof task.getNextRun === "function" ? task.getNextRun() : null;
 
   logEvent(logger, "info", "[ucc-webhook] scheduler started", {
-    schedule: SCHEDULE_EXPRESSION,
-    timezone: SCHEDULE_TIMEZONE,
+    schedule: scheduleCron,
+    timezone: scheduleTimezone,
     nextRun: nextRun ? nextRun.toISOString() : null,
   });
 

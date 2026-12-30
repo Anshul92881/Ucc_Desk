@@ -222,12 +222,35 @@ Existing MySQL data and uploads are preserved (named volumes are not removed).
 
 ## Daily UCC webhook processing
 
-The backend now processes `tbl_ucc_number` rows whose `status = 'not_updated'`
-every day at **22:00 Asia/Kolkata**, independent of the host timezone. It runs
-inside the existing backend container (no separate worker, no new public port).
+The backend processes `tbl_ucc_number` rows whose `status = 'not_updated'`
+on an automatic schedule that defaults to **22:00 Asia/Kolkata**, independent
+of the host timezone. It runs inside the existing backend container (no
+separate worker, no new public port).
 
-### Schedule and overlap prevention
-- Schedule: `0 22 * * *` in `Asia/Kolkata` (via `node-cron`).
+### Schedule configuration
+| Variable | Default | Meaning |
+|---|---|---|
+| `WEBHOOK_SCHEDULER_ENABLED` | `true` | Set to `false` to disable only automatic scheduling. |
+| `WEBHOOK_SCHEDULE_CRON` | `0 22 * * *` | `node-cron` expression for the automatic run. |
+| `WEBHOOK_SCHEDULE_TIMEZONE` | `Asia/Kolkata` | IANA timezone used to interpret the cron expression. |
+
+The cron expression and timezone are validated at backend startup. An
+explicitly configured invalid value stops startup with a configuration error
+that names the invalid variable. The configured schedule and timezone are
+logged at startup. After editing `.env`, recreate the backend container so
+Compose applies the new environment; schedule-only changes do not require an
+image rebuild:
+
+```bash
+cd /opt/uccdesk
+docker compose up -d --force-recreate backend
+docker compose logs backend
+```
+
+A plain `docker compose restart` reuses the existing container environment;
+use the recreate command above after changing these values in `.env`.
+
+### Overlap prevention
 - `noOverlap: true` skips a scheduled run if a previous run is still active.
 - A MySQL named lock (`GET_LOCK`) serializes execution across backend
   instances, so two containers never process the same record.
@@ -282,7 +305,9 @@ keeps accepting `pending` values already in the table.
 `POST /api/ucc/processing/run` — authenticated, restricted to `super_admin`
 (reuses `authMiddleware` + `requireSuperAdmin`). Returns `job_id` + `status`,
 rejects with 409 while a job is running, runs non-blocking, and never returns
-webhook URLs or secrets.
+webhook URLs or secrets. This endpoint remains operational when
+`WEBHOOK_SCHEDULER_ENABLED=false`; disabling automatic scheduling does not
+disable manual processing.
 
 ### Logs
 Each job logs job ID, start/completion time, selected count, resolved count,
@@ -290,9 +315,12 @@ not_found count, failed/deferred count, report rows inserted, webhook
 failures/timeouts, invalid date count, and batch progress. No passwords or
 sensitive webhook response data are logged.
 
-### Deploying the new feature
-The backend image now includes the new `node-cron` dependency, so the backend
-image must be rebuilt before the scheduler runs:
+### Deploying webhook scheduler changes
+Schedule and timezone changes are runtime configuration and do not require an
+image rebuild. After editing `.env`, use
+`docker compose up -d --force-recreate backend` as shown above. The commands
+below are only needed when deploying the scheduler code with a new backend
+image:
 
 ```bash
 # Approach A (prebuilt images, recommended)
