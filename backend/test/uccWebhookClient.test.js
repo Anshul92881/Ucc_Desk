@@ -1,6 +1,10 @@
 const assert = require("node:assert");
 const test = require("node:test");
-const { callWebhook, validateWebhookPayload } = require("../services/webhookClient");
+const {
+  callWebhook,
+  parseWebhookResponseText,
+  validateWebhookPayload,
+} = require("../services/webhookClient");
 
 class MockResponse {
   constructor(status, body) {
@@ -8,6 +12,7 @@ class MockResponse {
     this.ok = status >= 200 && status < 300;
     this._body = body;
   }
+
   async text() {
     return this._body;
   }
@@ -17,23 +22,27 @@ function jsonBody(payload) {
   return JSON.stringify(payload);
 }
 
+function record(overrides = {}) {
+  return {
+    userId: 1,
+    username: "alice",
+    emailid: "a@x.com",
+    servernumber: "S1",
+    number: "9999999999",
+    ...overrides,
+  };
+}
+
 test("webhookClient: success with multiple records returns them", async () => {
   const payload = {
     status: true,
-    data: [
-      { userId: 1, username: "alice", emailid: "a@x.com", servernumber: "S1", number: "9999999999" },
-      { userId: "2", username: "bob", emailid: "b@x.com", servernumber: "S2", number: "8888888888" },
-    ],
+    data: [record(), record({ userId: "2", username: "bob" })],
   };
-
-  const fetchImpl = () =>
-    Promise.resolve(new MockResponse(200, jsonBody(payload)));
-
   const result = await callWebhook({
     url: "https://example.com/webhook",
     number: "9999999999",
     uccDate: "01-01-2026 00:00:00",
-    fetchImpl,
+    fetchImpl: () => Promise.resolve(new MockResponse(200, jsonBody(payload))),
     timeoutMs: 5000,
     maxRetries: 0,
   });
@@ -41,21 +50,18 @@ test("webhookClient: success with multiple records returns them", async () => {
   assert.ok(result.ok);
   assert.strictEqual(result.records.length, 2);
   assert.strictEqual(result.records[0].userId, "1");
-  assert.strictEqual(result.records[0].servernumber, "S1");
-  assert.strictEqual(result.records[1].number, "8888888888");
+  assert.strictEqual(result.records[1].number, "9999999999");
 });
 
-test("webhookClient: success with zero records returns empty array", async () => {
-  const fetchImpl = () =>
-    Promise.resolve(
-      new MockResponse(200, jsonBody({ status: true, data: [] })),
-    );
-
+test("webhookClient: true with an empty records array is a valid no-match", async () => {
   const result = await callWebhook({
     url: "https://example.com/webhook",
     number: "9999999999",
     uccDate: "01-01-2026 00:00:00",
-    fetchImpl,
+    fetchImpl: () =>
+      Promise.resolve(
+        new MockResponse(200, jsonBody({ status: true, data: [] })),
+      ),
     timeoutMs: 5000,
     maxRetries: 0,
   });
@@ -64,14 +70,52 @@ test("webhookClient: success with zero records returns empty array", async () =>
   assert.deepStrictEqual(result.records, []);
 });
 
-test("webhookClient: non-success HTTP status is failure, not ok", async () => {
-  const fetchImpl = () => Promise.resolve(new MockResponse(500, "error"));
-
+test("webhookClient: false is a valid no-match response for every endpoint", async () => {
+  let calls = 0;
   const result = await callWebhook({
     url: "https://example.com/webhook",
     number: "9999999999",
     uccDate: "01-01-2026 00:00:00",
-    fetchImpl,
+    fetchImpl: () => {
+      calls += 1;
+      return Promise.resolve(new MockResponse(200, jsonBody({ status: false })));
+    },
+    timeoutMs: 5000,
+    maxRetries: 2,
+  });
+
+  assert.ok(result.ok);
+  assert.deepStrictEqual(result.records, []);
+  assert.strictEqual(calls, 1);
+});
+
+test("webhookClient: false with an empty data array is also a no-match", () => {
+  const parsed = parseWebhookResponseText(
+    jsonBody({ status: false, data: [] }),
+  );
+
+  assert.deepStrictEqual(parsed, { ok: true, records: [] });
+});
+
+test("webhookClient: false with malformed or non-empty data remains a technical failure", () => {
+  for (const data of ["invalid", [record()]]) {
+    const parsed = parseWebhookResponseText(
+      jsonBody({ status: false, data }),
+    );
+
+    assert.deepStrictEqual(parsed, {
+      ok: false,
+      errorType: "unexpected_structure",
+    });
+  }
+});
+
+test("webhookClient: non-success HTTP status is a technical failure", async () => {
+  const result = await callWebhook({
+    url: "https://example.com/webhook",
+    number: "9999999999",
+    uccDate: "01-01-2026 00:00:00",
+    fetchImpl: () => Promise.resolve(new MockResponse(500, "error")),
     timeoutMs: 5000,
     maxRetries: 1,
   });
@@ -81,14 +125,12 @@ test("webhookClient: non-success HTTP status is failure, not ok", async () => {
   assert.strictEqual(result.httpStatus, 500);
 });
 
-test("webhookClient: invalid JSON is failure", async () => {
-  const fetchImpl = () => Promise.resolve(new MockResponse(200, "not json"));
-
+test("webhookClient: invalid JSON is a technical failure", async () => {
   const result = await callWebhook({
     url: "https://example.com/webhook",
     number: "9999999999",
     uccDate: "01-01-2026 00:00:00",
-    fetchImpl,
+    fetchImpl: () => Promise.resolve(new MockResponse(200, "not json")),
     timeoutMs: 5000,
     maxRetries: 0,
   });
@@ -97,32 +139,13 @@ test("webhookClient: invalid JSON is failure", async () => {
   assert.strictEqual(result.errorType, "invalid_json");
 });
 
-test("webhookClient: API failure status:false is failure", async () => {
-  const fetchImpl = () =>
-    Promise.resolve(new MockResponse(200, jsonBody({ status: false, data: [] })));
-
+test("webhookClient: missing status is malformed", async () => {
   const result = await callWebhook({
     url: "https://example.com/webhook",
     number: "9999999999",
     uccDate: "01-01-2026 00:00:00",
-    fetchImpl,
-    timeoutMs: 5000,
-    maxRetries: 0,
-  });
-
-  assert.ok(!result.ok);
-  assert.strictEqual(result.errorType, "api_failure");
-});
-
-test("webhookClient: missing status field is unexpected_structure", async () => {
-  const fetchImpl = () =>
-    Promise.resolve(new MockResponse(200, jsonBody({ data: [] })));
-
-  const result = await callWebhook({
-    url: "https://example.com/webhook",
-    number: "9999999999",
-    uccDate: "01-01-2026 00:00:00",
-    fetchImpl,
+    fetchImpl: () =>
+      Promise.resolve(new MockResponse(200, jsonBody({ data: [] }))),
     timeoutMs: 5000,
     maxRetries: 0,
   });
@@ -131,14 +154,22 @@ test("webhookClient: missing status field is unexpected_structure", async () => 
   assert.strictEqual(result.errorType, "unexpected_structure");
 });
 
-test("webhookClient: network error is failure", async () => {
-  const fetchImpl = () => Promise.reject(new TypeError("fetch failed"));
+test("webhookClient: malformed true records are rejected", () => {
+  const result = validateWebhookPayload({
+    status: true,
+    data: [record({ username: "" })],
+  });
 
+  assert.ok(!result.ok);
+  assert.strictEqual(result.errorType, "unexpected_structure");
+});
+
+test("webhookClient: network error is a technical failure", async () => {
   const result = await callWebhook({
     url: "https://example.com/webhook",
     number: "9999999999",
     uccDate: "01-01-2026 00:00:00",
-    fetchImpl,
+    fetchImpl: () => Promise.reject(new TypeError("fetch failed")),
     timeoutMs: 5000,
     maxRetries: 0,
   });
@@ -149,19 +180,17 @@ test("webhookClient: network error is failure", async () => {
 
 test("webhookClient: timeout on hanging request counts timeout", async () => {
   let calls = 0;
-  const fetchImpl = () => {
-    calls += 1;
-    return new Promise(() => {}); // never resolves
-  };
-
   const result = await callWebhook({
     url: "https://example.com/webhook",
     number: "9999999999",
     uccDate: "01-01-2026 00:00:00",
-    fetchImpl,
+    fetchImpl: () => {
+      calls += 1;
+      return new Promise(() => {});
+    },
     timeoutMs: 20,
     maxRetries: 1,
-    sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
+    sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
   });
 
   assert.ok(!result.ok);
@@ -170,14 +199,23 @@ test("webhookClient: timeout on hanging request counts timeout", async () => {
   assert.strictEqual(calls, 2);
 });
 
-test("webhookClient: payload with missing required field is unexpected_structure", () => {
-  const ok = validateWebhookPayload({
-    status: true,
-    data: [{ userId: "1", username: "", emailid: "a@x.com", servernumber: "S1" }],
+test("webhookClient: HTTP, JSON and schema failures remain retryable", async () => {
+  const responses = [
+    new MockResponse(500, "error"),
+    new MockResponse(200, "not json"),
+    new MockResponse(200, jsonBody({ status: true, data: [{}] })),
+  ];
+  let calls = 0;
+  const result = await callWebhook({
+    url: "https://example.com/webhook",
+    number: "9999999999",
+    uccDate: "01-01-2026 00:00:00",
+    fetchImpl: () => Promise.resolve(responses[calls++]),
+    timeoutMs: 5000,
+    maxRetries: 2,
   });
-  assert.ok(!ok.ok);
-  assert.strictEqual(ok.errorType, "unexpected_structure");
+
+  assert.ok(!result.ok);
+  assert.strictEqual(result.errorType, "unexpected_structure");
+  assert.strictEqual(calls, 3);
 });
-
-
-

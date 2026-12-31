@@ -70,11 +70,10 @@ function createWebhookJobRunner({
           durationMs: completedAt.getTime() - startedAt.getTime(),
           webhookCount: summary?.webhookCount ?? 0,
           selected: summary?.selected ?? 0,
-          resolved: summary?.resolved ?? 0,
+          updated: summary?.updated ?? 0,
           notFound: summary?.notFound ?? 0,
           failedDeferred: summary?.failedDeferred ?? 0,
           reportsInserted: summary?.reportsInserted ?? 0,
-          resolvedReportsInserted: summary?.resolvedReportsInserted ?? 0,
           notResolvedReportsInserted:
             summary?.notResolvedReportsInserted ?? 0,
           webhookFailures: summary?.webhookFailures ?? 0,

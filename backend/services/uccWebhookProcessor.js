@@ -27,11 +27,10 @@ async function runWithConcurrency(items, limit, worker) {
 
 function emptyDelta() {
   return {
-    resolved: 0,
+    updated: 0,
     notFound: 0,
     failedDeferred: 0,
     reportsInserted: 0,
-    resolvedReportsInserted: 0,
     notResolvedReportsInserted: 0,
     webhookFailures: 0,
     webhookTimeouts: 0,
@@ -62,12 +61,11 @@ async function runWebhookJob({
   const summary = {
     webhookCount: 0,
     selected: 0,
-    resolved: 0,
+    updated: 0,
     notFound: 0,
     failedDeferred: 0,
     batches: 0,
     reportsInserted: 0,
-    resolvedReportsInserted: 0,
     notResolvedReportsInserted: 0,
     webhookFailures: 0,
     webhookTimeouts: 0,
@@ -195,8 +193,8 @@ async function runWebhookJob({
       allWebhooksSucceeded,
     });
 
-    if (outcome.outcome === "resolved") {
-      delta.resolved += 1;
+    if (outcome.outcome === "updated") {
+      delta.updated += 1;
     } else if (outcome.outcome === "not_found") {
       delta.notFound += 1;
     } else if (outcome.outcome === "deferred") {
@@ -211,7 +209,6 @@ async function runWebhookJob({
     }
 
     delta.reportsInserted += outcome.insertedRows || 0;
-    delta.resolvedReportsInserted += outcome.insertedResolved || 0;
     delta.notResolvedReportsInserted += outcome.insertedNotResolved || 0;
     return delta;
   }
@@ -279,11 +276,10 @@ async function runWebhookJob({
     );
 
     for (const delta of batchResults) {
-      summary.resolved += delta.resolved;
+      summary.updated += delta.updated;
       summary.notFound += delta.notFound;
       summary.failedDeferred += delta.failedDeferred;
       summary.reportsInserted += delta.reportsInserted;
-      summary.resolvedReportsInserted += delta.resolvedReportsInserted;
       summary.notResolvedReportsInserted += delta.notResolvedReportsInserted;
       summary.webhookFailures += delta.webhookFailures;
       summary.webhookTimeouts += delta.webhookTimeouts;
@@ -297,7 +293,7 @@ async function runWebhookJob({
       batch: summary.batches,
       claimed: batch.length,
       selected: summary.selected,
-      resolved: summary.resolved,
+      updated: summary.updated,
       notFound: summary.notFound,
       failedDeferred: summary.failedDeferred,
       reportsInserted: summary.reportsInserted,

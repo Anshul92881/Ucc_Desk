@@ -8,8 +8,10 @@ function hashKey(parts) {
   return crypto.createHash("sha256").update(JSON.stringify(parts)).digest("hex");
 }
 
-function buildResolvedDedupeKey(source, normalizedDate, record) {
+function buildReportDedupeKey(source, normalizedDate, record) {
   return hashKey([
+    // Retain the legacy namespace so existing dedupe_key values still match.
+    // This is an opaque key, not a report status.
     "resolved",
     source.ucc_file_id,
     source.id,
@@ -23,8 +25,16 @@ function buildResolvedDedupeKey(source, normalizedDate, record) {
   ]);
 }
 
+// Backwards-compatible exports for existing callers. The processor does not
+// use the legacy no-match placeholder key.
+const buildResolvedDedupeKey = buildReportDedupeKey;
+
 function buildNotResolvedDedupeKey(source) {
   return hashKey(["not_resolved", source.ucc_file_id, source.id]);
 }
 
-module.exports = { buildResolvedDedupeKey, buildNotResolvedDedupeKey };
+module.exports = {
+  buildReportDedupeKey,
+  buildResolvedDedupeKey,
+  buildNotResolvedDedupeKey,
+};

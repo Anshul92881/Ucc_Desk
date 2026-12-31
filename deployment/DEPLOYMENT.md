@@ -278,13 +278,16 @@ start.
   `Content-Type: application/json` to **every** configured webhook URL.
 - `ucc_date` (VARCHAR) is normalized to exactly `DD-MM-YYYY HH:mm:ss` with no
   timezone conversion; invalid dates are logged, not sent, and left retryable.
-- One or more records → inserted into `tbl_ucc_report` (`status='resolved'`),
-  source marked `status='updated'`.
-- All webhooks succeed with zero records → exactly one report row with NULL
-  response columns (`status='not_resolved'`), source marked `status='not_found'`.
-- Any webhook failure → number is **not** marked `not_found`; it stays
-  `not_updated`/`in_progress` for retry. Successful results from the run are
-  preserved and deduplicated on retry via a `dedupe_key` unique constraint.
+- `status: true` with records → every returned record is inserted into
+  `tbl_ucc_report` with `status='not_resolved'`; processing never automatically
+  marks these rows `resolved`. If all webhooks succeed and at least one returned
+  records, the source is marked `status='updated'`.
+- `status: false` is a valid no-match response for every webhook. Valid no-match
+  responses insert no report rows; if every webhook returns no matches and there
+  are no technical failures, the source is marked `status='not_found'`.
+- Timeout, network, non-2xx, invalid JSON, or malformed responses are technical
+  failures. The source stays `not_updated` for retry, while successful records
+  from other webhooks are preserved and deduplicated via `dedupe_key`.
 
 ### Schema migration (additive, safe)
 A startup migration (`services/schemaMigration.js`) runs on every backend boot
@@ -310,7 +313,7 @@ webhook URLs or secrets. This endpoint remains operational when
 disable manual processing.
 
 ### Logs
-Each job logs job ID, start/completion time, selected count, resolved count,
+Each job logs job ID, start/completion time, selected count, updated count,
 not_found count, failed/deferred count, report rows inserted, webhook
 failures/timeouts, invalid date count, and batch progress. No passwords or
 sensitive webhook response data are logged.

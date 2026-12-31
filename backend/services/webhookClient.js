@@ -24,7 +24,14 @@ function validateWebhookPayload(payload) {
   }
 
   if (payload.status === false) {
-    return { ok: false, errorType: "api_failure" };
+    if (
+      payload.data !== undefined &&
+      (!Array.isArray(payload.data) || payload.data.length > 0)
+    ) {
+      return { ok: false, errorType: "unexpected_structure" };
+    }
+
+    return { ok: true, records: [] };
   }
 
   if (payload.status !== true) {

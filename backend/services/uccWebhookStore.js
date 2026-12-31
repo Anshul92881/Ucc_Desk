@@ -2,12 +2,26 @@
 // Uses a server-wide MySQL named lock (safe across backend instances) plus
 // transactional row claiming with FOR UPDATE SKIP LOCKED and job-id fencing.
 
-const {
-  buildResolvedDedupeKey,
-  buildNotResolvedDedupeKey,
-} = require("../utils/uccDedupe");
+// Keep the legacy dedupe-key format so existing report rows remain deduplicated.
+// The key is only a uniqueness identifier; it does not control report status.
+const { buildReportDedupeKey } = require("../utils/uccDedupe");
 
 const PROCESSING_LOCK_NAME = "ucc_desk_webhook_processing";
+
+async function fetchWebhookEndpoints(pool) {
+  const [rows] = await pool.execute(
+    "SELECT id, webhook_url FROM tbl_ucc_webhook ORDER BY id ASC",
+  );
+
+  return rows.map((row) => ({ id: row.id, url: row.webhook_url }));
+}
+
+function wasInserted(result) {
+  // MySQL can report affectedRows=1 for a no-op ON DUPLICATE KEY update.
+  // A new auto-increment insert has a non-zero insertId; a duplicate does not.
+  if (result.insertId === undefined) return result.affectedRows === 1;
+  return result.affectedRows === 1 && Number(result.insertId) > 0;
+}
 
 function createWebhookStore(pool) {
   return {
@@ -77,12 +91,13 @@ function createWebhookStore(pool) {
       );
     },
 
-    async getWebhookUrls() {
-      const [rows] = await pool.execute(
-        "SELECT webhook_url FROM tbl_ucc_webhook ORDER BY id ASC",
-      );
+    async getWebhookEndpoints() {
+      return fetchWebhookEndpoints(pool);
+    },
 
-      return rows.map((row) => row.webhook_url);
+    async getWebhookUrls() {
+      const endpoints = await fetchWebhookEndpoints(pool);
+      return endpoints.map((endpoint) => endpoint.url);
     },
 
     // Called only after acquiring the exclusive job lock, so any row still
@@ -165,14 +180,14 @@ function createWebhookStore(pool) {
       return result.affectedRows > 0;
     },
 
-    // Persists reports and updates source status atomically, fenced by jobId.
-    // Successful records from a partially failed run are still inserted
-    // (deduped on retry) while the source stays not_updated for retry.
+    // Persist matching reports and the final source state atomically. Successful
+    // records are retained even when another webhook has a technical failure;
+    // the source is then returned to not_updated for a safe retry.
     async finalizeNumber({
       jobId,
       row,
       normalizedDate,
-      records,
+      records = [],
       allWebhooksSucceeded,
     }) {
       const connection = await pool.getConnection();
@@ -199,15 +214,14 @@ function createWebhookStore(pool) {
           return {
             outcome: "lost",
             insertedRows: 0,
-            insertedResolved: 0,
             insertedNotResolved: 0,
           };
         }
 
-        let insertedResolved = 0;
+        let insertedNotResolved = 0;
 
         for (const record of records) {
-          const dedupeKey = buildResolvedDedupeKey(
+          const dedupeKey = buildReportDedupeKey(
             source,
             normalizedDate,
             record,
@@ -217,7 +231,7 @@ function createWebhookStore(pool) {
             `INSERT INTO tbl_ucc_report
                (ucc_file_id, ucc_id, mobile_number, ucc_date,
                 username, email_id, user_id, server_name, status, dedupe_key)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'resolved', ?)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'not_resolved', ?)
              ON DUPLICATE KEY UPDATE id = id`,
             [
               source.ucc_file_id,
@@ -232,76 +246,16 @@ function createWebhookStore(pool) {
             ],
           );
 
-          if (result.affectedRows === 1) {
-            insertedResolved += 1;
+          if (wasInserted(result)) {
+            insertedNotResolved += 1;
           }
         }
 
-        if (!allWebhooksSucceeded) {
-          const [deferResult] = await connection.execute(
-            `UPDATE tbl_ucc_number
-             SET status = 'not_updated',
-                 processing_job_id = NULL,
-                 processing_started_at = NULL
-             WHERE id = ?
-               AND status = 'in_progress'
-               AND processing_job_id = ?`,
-            [source.id, jobId],
-          );
-
-          if (deferResult.affectedRows !== 1) {
-            throw new Error("Failed to defer UCC number");
-          }
-
-          await connection.commit();
-
-          return {
-            outcome: "deferred",
-            insertedRows: insertedResolved,
-            insertedResolved,
-            insertedNotResolved: 0,
-          };
-        }
-
-        const [resolvedRows] = await connection.execute(
-          `SELECT COUNT(*) AS count
-           FROM tbl_ucc_report
-           WHERE ucc_file_id = ?
-             AND ucc_id = ?
-             AND status = 'resolved'`,
-          [source.ucc_file_id, source.id],
-        );
-
-        const hasResolved = Number(resolvedRows[0]?.count ?? 0) > 0;
-        let insertedNotResolved = 0;
-        let finalStatus;
-
-        if (hasResolved) {
-          finalStatus = "updated";
-        } else {
-          const dedupeKey = buildNotResolvedDedupeKey(source);
-
-          const [result] = await connection.execute(
-            `INSERT INTO tbl_ucc_report
-               (ucc_file_id, ucc_id, mobile_number, ucc_date,
-                username, email_id, user_id, server_name, status, dedupe_key)
-             VALUES (?, ?, ?, ?, NULL, NULL, NULL, NULL, 'not_resolved', ?)
-             ON DUPLICATE KEY UPDATE id = id`,
-            [
-              source.ucc_file_id,
-              source.id,
-              source.mobile_number,
-              normalizedDate,
-              dedupeKey,
-            ],
-          );
-
-          if (result.affectedRows === 1) {
-            insertedNotResolved = 1;
-          }
-
-          finalStatus = "not_found";
-        }
+        const finalStatus = !allWebhooksSucceeded
+          ? "not_updated"
+          : records.length > 0
+            ? "updated"
+            : "not_found";
 
         const [updateResult] = await connection.execute(
           `UPDATE tbl_ucc_number
@@ -321,9 +275,8 @@ function createWebhookStore(pool) {
         await connection.commit();
 
         return {
-          outcome: finalStatus === "updated" ? "resolved" : "not_found",
-          insertedRows: insertedResolved + insertedNotResolved,
-          insertedResolved,
+          outcome: finalStatus === "not_updated" ? "deferred" : finalStatus,
+          insertedRows: insertedNotResolved,
           insertedNotResolved,
         };
       } catch (error) {

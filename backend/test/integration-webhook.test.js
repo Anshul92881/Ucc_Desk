@@ -24,6 +24,7 @@ const pool = mysql.createPool({
 const { migrateSchema, MIGRATION_LOCK_NAME } = require("../services/schemaMigration");
 const { createWebhookStore, PROCESSING_LOCK_NAME } = require("../services/uccWebhookStore");
 const { createWebhookJobRunner } = require("../services/uccWebhookJobRunner");
+const { runWebhookJob } = require("../services/uccWebhookProcessor");
 const {
   startWebhookScheduler,
   SCHEDULE_EXPRESSION,
@@ -31,7 +32,7 @@ const {
 } = require("../services/uccWebhookScheduler");
 const { loadWebhookProcessingConfig } = require("../config/webhookProcessing");
 const { normalizeUccDate } = require("../utils/uccDate");
-const { buildResolvedDedupeKey, buildNotResolvedDedupeKey } = require("../utils/uccDedupe");
+const { buildReportDedupeKey } = require("../utils/uccDedupe");
 
 // -------- helpers --------
 
@@ -215,6 +216,75 @@ async function captureWebhookCalls() {
   return { calls, fetchImpl };
 }
 
+function mockHttpResponse(payload, status = 200) {
+  return {
+    status,
+    ok: status >= 200 && status < 300,
+    async text() {
+      return typeof payload === "string" ? payload : JSON.stringify(payload);
+    },
+  };
+}
+
+function webhookRecord(overrides = {}) {
+  return {
+    userId: "1",
+    username: "alice",
+    emailid: "a@x.com",
+    servernumber: "S1",
+    number: "9999999001",
+    ...overrides,
+  };
+}
+
+async function seedSingleNumberWithTwoWebhooks() {
+  await truncateTables();
+  await insertSeedData();
+  await query("DELETE FROM tbl_ucc_number WHERE id > 1");
+  await query("DELETE FROM tbl_ucc_webhook");
+
+  const firstUrl = "https://first.test/webhook";
+  const secondUrl = "https://second.test/webhook";
+  const [firstResult] = await pool.execute(
+    "INSERT INTO tbl_ucc_webhook (webhook_url) VALUES (?)",
+    [firstUrl],
+  );
+  const [secondResult] = await pool.execute(
+    "INSERT INTO tbl_ucc_webhook (webhook_url) VALUES (?)",
+    [secondUrl],
+  );
+  const numberId = (await query("SELECT id FROM tbl_ucc_number LIMIT 1"))[0].id;
+
+  await migrateSchema(pool, console);
+
+  return {
+    firstUrl,
+    secondUrl,
+    firstId: firstResult.insertId,
+    secondId: secondResult.insertId,
+    numberId,
+  };
+}
+
+async function runSingleNumberJob(store, fetchImpl, jobId) {
+  return runWebhookJob({
+    jobId,
+    store,
+    fetchImpl,
+    config: {
+      batchSize: 100,
+      concurrency: 1,
+      timeoutMs: 1000,
+      maxRetries: 0,
+      retryDelayMs: 0,
+      requestDelayMs: 0,
+    },
+    logger: console,
+    lease: { verify: async () => true, release: async () => {} },
+    isAborted: () => false,
+  });
+}
+
 // =====================================================================
 // TESTS
 // =====================================================================
@@ -294,7 +364,7 @@ test("05. dedupe_key unique constraint works with existing and new report record
   const source = { ucc_file_id: fileId, id: 1, mobile_number: '9999999001' };
   const date = '01-01-2026 00:00:00';
   const record = { userId: '1', username: 'olduser', emailid: 'old@x.com', servernumber: 'SRV1', number: '9999999001' };
-  const key = buildResolvedDedupeKey(source, date, record);
+  const key = buildReportDedupeKey(source, date, record);
 
   const r1 = await query(
     `INSERT INTO tbl_ucc_report (ucc_file_id, ucc_id, mobile_number, ucc_date, username, email_id, user_id, server_name, status, dedupe_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'resolved', ?)`,
@@ -458,8 +528,8 @@ test("10. report inserts and source status updates are atomic", async () => {
       allWebhooksSucceeded: true
     });
 
-    assert.strictEqual(result.outcome, "resolved");
-    assert.strictEqual(result.insertedResolved, 1);
+    assert.strictEqual(result.outcome, "updated");
+    assert.strictEqual(result.insertedNotResolved, 1);
     assert.strictEqual(result.insertedRows, 1);
 
     // Source status updated
@@ -469,7 +539,7 @@ test("10. report inserts and source status updates are atomic", async () => {
     const reports = await query(`SELECT * FROM tbl_ucc_report WHERE ucc_id = ? AND ucc_file_id = ?`, [row.id, row.ucc_file_id]);
     assert.strictEqual(reports.length, 1);
     assert.strictEqual(reports[0].username, "alice");
-    assert.strictEqual(reports[0].status, "resolved");
+    assert.strictEqual(reports[0].status, "not_resolved");
     assert.ok(reports[0].dedupe_key, "dedupe_key populated");
   } finally {
     await lease.release();
@@ -490,7 +560,7 @@ test("11. partial webhook success followed by retry does not duplicate reports",
     const row = batch.find(r => r.mobile_number === "9999999002");
     assert.ok(row);
 
-    // First finalize: all succeed with one record -> resolved
+    // First finalize: all succeed with one record -> updated
     const records1 = [{ userId: '1', username: 'bob', emailid: 'b@x.com', servernumber: 'S2', number: '9999999002' }];
     const r1 = await store.finalizeNumber({
       jobId: "job-retry", row,
@@ -498,7 +568,7 @@ test("11. partial webhook success followed by retry does not duplicate reports",
       records: records1,
       allWebhooksSucceeded: true
     });
-    assert.strictEqual(r1.outcome, "resolved");
+    assert.strictEqual(r1.outcome, "updated");
     assert.strictEqual(await getStatus("tbl_ucc_number", "id", row.id), "updated");
 
     // Count reports for this source
@@ -521,7 +591,7 @@ test("11. partial webhook success followed by retry does not duplicate reports",
       records: records2,
       allWebhooksSucceeded: true
     });
-    assert.strictEqual(r2.outcome, "resolved");
+    assert.strictEqual(r2.outcome, "updated");
     count = await query(`SELECT COUNT(*) AS c FROM tbl_ucc_report WHERE ucc_id = ?`, [row.id]);
     assert.strictEqual(count[0].c, 1, "retry did not duplicate report rows");
   } finally {
@@ -667,6 +737,306 @@ test("17. full job end-to-end with mocked webhook (no external calls)", async ()
 
   // Cleanup runner
   await runner.abort();
+});
+
+test("18. false plus records inserts not_resolved and updates source", async () => {
+  const endpoints = await seedSingleNumberWithTwoWebhooks();
+  const store = createWebhookStore(pool);
+  const storedEndpoints = await store.getWebhookEndpoints();
+
+  assert.deepStrictEqual(
+    storedEndpoints.map((endpoint) => endpoint.id),
+    [endpoints.firstId, endpoints.secondId],
+  );
+
+  const summary = await runSingleNumberJob(
+    store,
+    async (url) => {
+      const payload = url === endpoints.firstUrl
+        ? { status: false }
+        : { status: true, data: [webhookRecord()] };
+      return mockHttpResponse(payload);
+    },
+    "job-false-and-records",
+  );
+
+  assert.strictEqual(summary.updated, 1);
+  assert.strictEqual(summary.notFound, 0);
+  assert.strictEqual(summary.failedDeferred, 0);
+  assert.strictEqual(summary.notResolvedReportsInserted, 1);
+  assert.strictEqual(
+    await getStatus("tbl_ucc_number", "id", endpoints.numberId),
+    "updated",
+  );
+
+  const reports = await query(
+    "SELECT ucc_id, status FROM tbl_ucc_report WHERE ucc_id = ?",
+    [endpoints.numberId],
+  );
+  assert.strictEqual(reports.length, 1);
+  assert.strictEqual(reports[0].ucc_id, endpoints.numberId);
+  assert.strictEqual(reports[0].status, "not_resolved");
+});
+
+test("19. multiple true responses insert every record as not_resolved", async () => {
+  const endpoints = await seedSingleNumberWithTwoWebhooks();
+  const store = createWebhookStore(pool);
+  const firstRecord = webhookRecord();
+  const secondRecord = webhookRecord({
+    userId: "2",
+    username: "bob",
+    emailid: "b@x.com",
+    servernumber: "S2",
+    number: "9999999002",
+  });
+
+  const summary = await runSingleNumberJob(
+    store,
+    async (url) => mockHttpResponse({
+      status: true,
+      data: [url === endpoints.firstUrl ? firstRecord : secondRecord],
+    }),
+    "job-multiple-records",
+  );
+
+  assert.strictEqual(summary.updated, 1);
+  assert.strictEqual(summary.notResolvedReportsInserted, 2);
+  assert.strictEqual(
+    await getStatus("tbl_ucc_number", "id", endpoints.numberId),
+    "updated",
+  );
+
+  const reports = await query(
+    "SELECT ucc_id, status FROM tbl_ucc_report WHERE ucc_id = ?",
+    [endpoints.numberId],
+  );
+  assert.strictEqual(reports.length, 2);
+  assert.ok(reports.every((report) => report.status === "not_resolved"));
+  assert.ok(reports.every((report) => report.ucc_id === endpoints.numberId));
+});
+
+test("20. all false responses insert no reports and mark not_found", async () => {
+  const endpoints = await seedSingleNumberWithTwoWebhooks();
+  const store = createWebhookStore(pool);
+
+  const summary = await runSingleNumberJob(
+    store,
+    async (url) => mockHttpResponse(
+      url === endpoints.firstUrl
+        ? { status: false }
+        : { status: false, data: [] },
+    ),
+    "job-all-false",
+  );
+
+  assert.strictEqual(summary.notFound, 1);
+  assert.strictEqual(summary.reportsInserted, 0);
+  assert.strictEqual(summary.notResolvedReportsInserted, 0);
+  assert.strictEqual(
+    await getStatus("tbl_ucc_number", "id", endpoints.numberId),
+    "not_found",
+  );
+  assert.strictEqual(
+    (await query("SELECT * FROM tbl_ucc_report WHERE ucc_id = ?", [endpoints.numberId])).length,
+    0,
+  );
+});
+
+test("21. records plus technical failure preserve inserts and stay retryable", async () => {
+  const endpoints = await seedSingleNumberWithTwoWebhooks();
+  const store = createWebhookStore(pool);
+
+  const summary = await runSingleNumberJob(
+    store,
+    async (url) => url === endpoints.firstUrl
+      ? mockHttpResponse({ status: true, data: [webhookRecord()] })
+      : mockHttpResponse("error", 500),
+    "job-partial-technical-failure",
+  );
+
+  assert.strictEqual(summary.failedDeferred, 1);
+  assert.strictEqual(summary.updated, 0);
+  assert.strictEqual(summary.notFound, 0);
+  assert.strictEqual(summary.notResolvedReportsInserted, 1);
+  assert.strictEqual(
+    await getStatus("tbl_ucc_number", "id", endpoints.numberId),
+    "not_updated",
+  );
+
+  const reports = await query(
+    "SELECT status FROM tbl_ucc_report WHERE ucc_id = ?",
+    [endpoints.numberId],
+  );
+  assert.strictEqual(reports.length, 1);
+  assert.strictEqual(reports[0].status, "not_resolved");
+});
+
+test("22. all technical failures stay retryable without not_found", async () => {
+  const endpoints = await seedSingleNumberWithTwoWebhooks();
+  const store = createWebhookStore(pool);
+
+  const summary = await runSingleNumberJob(
+    store,
+    async () => mockHttpResponse("error", 500),
+    "job-all-technical-failures",
+  );
+
+  assert.strictEqual(summary.failedDeferred, 1);
+  assert.strictEqual(summary.notFound, 0);
+  assert.strictEqual(summary.webhookFailures, 2);
+  assert.strictEqual(summary.reportsInserted, 0);
+  assert.strictEqual(
+    await getStatus("tbl_ucc_number", "id", endpoints.numberId),
+    "not_updated",
+  );
+  assert.strictEqual(
+    (await query("SELECT * FROM tbl_ucc_report WHERE ucc_id = ?", [endpoints.numberId])).length,
+    0,
+  );
+});
+
+test("23. true with empty records inserts nothing and marks not_found", async () => {
+  const endpoints = await seedSingleNumberWithTwoWebhooks();
+  const store = createWebhookStore(pool);
+
+  const summary = await runSingleNumberJob(
+    store,
+    async (url) => mockHttpResponse(
+      url === endpoints.firstUrl
+        ? { status: true, data: [] }
+        : { status: false },
+    ),
+    "job-empty-true",
+  );
+
+  assert.strictEqual(summary.notFound, 1);
+  assert.strictEqual(summary.reportsInserted, 0);
+  assert.strictEqual(
+    await getStatus("tbl_ucc_number", "id", endpoints.numberId),
+    "not_found",
+  );
+  assert.strictEqual(
+    (await query("SELECT * FROM tbl_ucc_report WHERE ucc_id = ?", [endpoints.numberId])).length,
+    0,
+  );
+});
+
+test("24. retry after partial failure deduplicates report rows", async () => {
+  const endpoints = await seedSingleNumberWithTwoWebhooks();
+  const store = createWebhookStore(pool);
+  const record = webhookRecord();
+  let run = 0;
+
+  const fetchImpl = async (url) => {
+    if (url === endpoints.firstUrl) {
+      return run === 0
+        ? mockHttpResponse({ status: true, data: [record] })
+        : mockHttpResponse({ status: false });
+    }
+
+    return run === 0
+      ? mockHttpResponse("error", 500)
+      : mockHttpResponse({ status: true, data: [record] });
+  };
+
+  const firstSummary = await runSingleNumberJob(
+    store,
+    fetchImpl,
+    "job-partial-first",
+  );
+  assert.strictEqual(firstSummary.failedDeferred, 1);
+  assert.strictEqual(firstSummary.notResolvedReportsInserted, 1);
+  assert.strictEqual(
+    await getStatus("tbl_ucc_number", "id", endpoints.numberId),
+    "not_updated",
+  );
+
+  run = 1;
+  const secondSummary = await runSingleNumberJob(
+    store,
+    fetchImpl,
+    "job-partial-retry",
+  );
+  assert.strictEqual(secondSummary.updated, 1);
+  assert.strictEqual(secondSummary.failedDeferred, 0);
+  assert.strictEqual(secondSummary.notResolvedReportsInserted, 0);
+  assert.strictEqual(
+    await getStatus("tbl_ucc_number", "id", endpoints.numberId),
+    "updated",
+  );
+
+  const reports = await query(
+    "SELECT status FROM tbl_ucc_report WHERE ucc_id = ?",
+    [endpoints.numberId],
+  );
+  assert.strictEqual(reports.length, 1);
+  assert.strictEqual(reports[0].status, "not_resolved");
+});
+
+test("25. no configured webhooks leaves business statuses unchanged", async () => {
+  const endpoints = await seedSingleNumberWithTwoWebhooks();
+  const store = createWebhookStore(pool);
+  const before = await query("SELECT id, status FROM tbl_ucc_number ORDER BY id");
+  await query("DELETE FROM tbl_ucc_webhook");
+  let webhookCalls = 0;
+
+  const summary = await runSingleNumberJob(
+    store,
+    async () => {
+      webhookCalls += 1;
+      throw new Error("webhook must not be called");
+    },
+    "job-no-webhooks",
+  );
+
+  assert.strictEqual(summary.selected, 0);
+  assert.strictEqual(webhookCalls, 0);
+  assert.deepStrictEqual(
+    await query("SELECT id, status FROM tbl_ucc_number ORDER BY id"),
+    before,
+  );
+  assert.strictEqual(
+    (await query("SELECT * FROM tbl_ucc_report WHERE ucc_id = ?", [endpoints.numberId])).length,
+    0,
+  );
+});
+
+test("26. processing never marks report rows resolved", async () => {
+  const endpoints = await seedSingleNumberWithTwoWebhooks();
+  const store = createWebhookStore(pool);
+  const source = (await query(
+    "SELECT ucc_file_id FROM tbl_ucc_number WHERE id = ?",
+    [endpoints.numberId],
+  ))[0];
+
+  await query(
+    `INSERT INTO tbl_ucc_report
+       (ucc_file_id, ucc_id, mobile_number, ucc_date, username, email_id, user_id, server_name, status)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'not_resolved')`,
+    [source.ucc_file_id, endpoints.numberId, "9999999001", "01-01-2026 00:00:00", "existing", "old@x.com", "old", "OLD"],
+  );
+
+  await runSingleNumberJob(
+    store,
+    async (url) => mockHttpResponse(
+      url === endpoints.firstUrl
+        ? { status: true, data: [webhookRecord({ username: "new" })] }
+        : { status: false },
+    ),
+    "job-report-status",
+  );
+
+  const reports = await query(
+    "SELECT ucc_id, status FROM tbl_ucc_report WHERE ucc_id = ?",
+    [endpoints.numberId],
+  );
+  assert.strictEqual(reports.length, 2);
+  assert.ok(reports.every((report) => report.status === "not_resolved"));
+  assert.ok(reports.every((report) => report.ucc_id === endpoints.numberId));
+  assert.strictEqual(
+    (await query("SELECT * FROM tbl_ucc_report WHERE ucc_id = ? AND status = 'resolved'", [endpoints.numberId])).length,
+    0,
+  );
 });
 
 // Teardown: close pool after all tests

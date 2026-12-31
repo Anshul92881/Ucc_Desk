@@ -18,10 +18,13 @@ function createMockStore(options = {}) {
     finalizeNumber: [],
   };
 
+  // Report keys survive reset() to model durable rows across job retries.
+  const reportKeys = new Set();
   let claimIndex = 0;
 
   return {
     calls,
+    reportKeys,
     reset() {
       calls.getWebhookUrls.length = 0;
       calls.recoverStaleInProgress.length = 0;
@@ -71,24 +74,29 @@ function createMockStore(options = {}) {
       }
 
       const { records, allWebhooksSucceeded } = args;
+      const newRecords = [];
 
-      // Any webhook failure -> deferred (number stays retryable).
+      for (const record of records) {
+        const key = JSON.stringify([args.row.id, record]);
+        if (!reportKeys.has(key)) {
+          reportKeys.add(key);
+          newRecords.push(record);
+        }
+      }
+
       if (!allWebhooksSucceeded) {
         return {
           outcome: "deferred",
-          insertedRows: 0,
-          insertedResolved: 0,
-          insertedNotResolved: 0,
+          insertedRows: newRecords.length,
+          insertedNotResolved: newRecords.length,
         };
       }
 
-      const hasResolved = records.length > 0;
-
+      const hasMatches = records.length > 0;
       return {
-        outcome: hasResolved ? "resolved" : "not_found",
-        insertedRows: records.length + (!hasResolved ? 1 : 0),
-        insertedResolved: records.length,
-        insertedNotResolved: !hasResolved ? 1 : 0,
+        outcome: hasMatches ? "updated" : "not_found",
+        insertedRows: newRecords.length,
+        insertedNotResolved: newRecords.length,
       };
     },
   };

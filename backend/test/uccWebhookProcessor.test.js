@@ -133,27 +133,27 @@ test("scenario 3: claims only not_updated numbers in batches", async () => {
   );
 });
 
-test("scenario 6: zero records from all webhooks -> one not_resolved report, source not_found", async () => {
+test("scenario 6: every webhook false -> no report, source not_found", async () => {
   const store = createMockStore({
     webhooks: ["https://w1.example.com", "https://w2.example.com"],
     claimBatches: [[baseRow(1)], []],
   });
   const fetchImpl = makeFetch([
-    { status: 200, body: jsonBody({ status: true, data: [] }) },
-    { status: 200, body: jsonBody({ status: true, data: [] }) },
+    { status: 200, body: jsonBody({ status: false }) },
+    { status: 200, body: jsonBody({ status: false, data: [] }) },
   ]);
 
   const { summary, calls } = await runProcessorScenario(store, fetchImpl);
 
   assert.strictEqual(summary.notFound, 1);
-  assert.strictEqual(summary.resolved, 0);
-  assert.strictEqual(summary.notResolvedReportsInserted, 1);
+  assert.strictEqual(summary.updated, 0);
+  assert.strictEqual(summary.notResolvedReportsInserted, 0);
   assert.strictEqual(calls.finalizeNumber.length, 1);
   assert.strictEqual(calls.finalizeNumber[0].allWebhooksSucceeded, true);
-  assert.strictEqual(calls.finalizeNumber[0].records.length, 0);
+  assert.deepStrictEqual(calls.finalizeNumber[0].records, []);
 });
 
-test("scenario 7: single record -> resolved report, source updated", async () => {
+test("scenario 7: single record -> not_resolved report, source updated", async () => {
   const recordBody = jsonBody({
     status: true,
     data: [{ userId: 1, username: "alice", emailid: "a@x.com", servernumber: "S1", number: "9999999999" }],
@@ -163,8 +163,8 @@ test("scenario 7: single record -> resolved report, source updated", async () =>
 
   const { summary, calls } = await runProcessorScenario(store, fetchImpl);
 
-  assert.strictEqual(summary.resolved, 1);
-  assert.strictEqual(summary.resolvedReportsInserted, 1);
+  assert.strictEqual(summary.updated, 1);
+  assert.strictEqual(summary.notResolvedReportsInserted, 1);
   assert.strictEqual(calls.finalizeNumber[0].records.length, 1);
   assert.strictEqual(calls.finalizeNumber[0].records[0].userId, "1");
 });
@@ -182,8 +182,8 @@ test("scenario 8: multiple records -> all inserted, source updated, no early sto
 
   const { summary, calls } = await runProcessorScenario(store, fetchImpl);
 
-  assert.strictEqual(summary.resolved, 1);
-  assert.strictEqual(summary.resolvedReportsInserted, 2);
+  assert.strictEqual(summary.updated, 1);
+  assert.strictEqual(summary.notResolvedReportsInserted, 2);
   assert.strictEqual(calls.finalizeNumber[0].records.length, 2);
 });
 
@@ -202,7 +202,7 @@ test("scenario 9: multi-URL collects records from every webhook", async () => {
   // Both webhooks succeeded and records from both were collected
   assert.strictEqual(calls.finalizeNumber[0].records.length, 2);
   assert.strictEqual(calls.finalizeNumber[0].allWebhooksSucceeded, true);
-  assert.strictEqual(summary.resolved, 1);
+  assert.strictEqual(summary.updated, 1);
 });
 
 test("scenario 10: any webhook failure keeps number retryable (not not_found)", async () => {
@@ -221,7 +221,7 @@ test("scenario 10: any webhook failure keeps number retryable (not not_found)", 
   // Not not_found: deferred for retry
   assert.strictEqual(summary.failedDeferred, 1);
   assert.strictEqual(summary.notFound, 0);
-  assert.strictEqual(summary.resolved, 0);
+  assert.strictEqual(summary.updated, 0);
   assert.strictEqual(calls.finalizeNumber[0].allWebhooksSucceeded, false);
   // The defer is performed atomically inside finalizeNumber (status fenced by
   // jobId), not via the standalone deferNumber method.
@@ -278,13 +278,14 @@ test("scenario 12: partial success retry preserves results without duplicates", 
 
   const run1 = await runProcessorScenario(store, fetchImpl);
   assert.strictEqual(run1.summary.failedDeferred, 1);
-  assert.strictEqual(run1.summary.resolvedReportsInserted, 0);
+  assert.strictEqual(run1.summary.notResolvedReportsInserted, 1);
 
   store.reset();
   const run2 = await runProcessorScenario(store, fetchImpl);
-  assert.strictEqual(run2.summary.resolved, 1);
-  // Idempotent dedupe: dedupe key identical -> no duplicate report rows
-  assert.strictEqual(run2.summary.resolvedReportsInserted, 1);
+  assert.strictEqual(run2.summary.updated, 1);
+  // The same durable report key is reused on retry.
+  assert.strictEqual(run2.summary.notResolvedReportsInserted, 0);
+  assert.strictEqual(store.reportKeys.size, 1);
 });
 
 test("scenario 13: concurrent prevention - second startJob rejected", async () => {
@@ -297,7 +298,7 @@ test("scenario 13: concurrent prevention - second startJob rejected", async () =
     recoverStaleInProgress: async () => 0,
     claimBatch: async () => [],
     deferNumber: async () => true,
-    finalizeNumber: async () => ({ outcome: "not_found", insertedRows: 0, insertedResolved: 0, insertedNotResolved: 0 }),
+    finalizeNumber: async () => ({ outcome: "not_found", insertedRows: 0, insertedNotResolved: 0 }),
   };
 
   const runner = createWebhookJobRunner({ pool, store });
@@ -379,6 +380,94 @@ test("scenario: MM/DD/YY dates are normalized in every webhook payload", async (
     "https://w1.example.com",
     "https://w2.example.com",
   ]);
+});
+
+test("scenario: false from one webhook and records from another -> updated", async () => {
+  const firstUrl = "https://first.example.com";
+  const secondUrl = "https://second.example.com";
+  const record = {
+    userId: "1",
+    username: "alice",
+    emailid: "a@x.com",
+    servernumber: "S1",
+    number: "9999999999",
+  };
+  const store = createMockStore({
+    webhooks: [firstUrl, secondUrl],
+    claimBatches: [[baseRow(1)], []],
+  });
+  const requests = [];
+  const fetchImpl = (url) => {
+    requests.push(url);
+    const payload = url === firstUrl
+      ? { status: false }
+      : { status: true, data: [record] };
+    return Promise.resolve(new MockResponse(200, jsonBody(payload)));
+  };
+
+  const { summary, calls } = await runProcessorScenario(store, fetchImpl);
+
+  assert.strictEqual(summary.updated, 1);
+  assert.strictEqual(summary.notFound, 0);
+  assert.strictEqual(summary.notResolvedReportsInserted, 1);
+  assert.strictEqual(summary.webhookFailures, 0);
+  assert.strictEqual(calls.finalizeNumber[0].allWebhooksSucceeded, true);
+  assert.strictEqual(calls.finalizeNumber[0].records.length, 1);
+  assert.deepStrictEqual(new Set(requests), new Set([firstUrl, secondUrl]));
+});
+
+test("scenario: true with empty records is a valid no-match", async () => {
+  const store = createMockStore({
+    webhooks: ["https://w1.example.com", "https://w2.example.com"],
+    claimBatches: [[baseRow(1)], []],
+  });
+  const fetchImpl = makeFetch([
+    { status: 200, body: jsonBody({ status: true, data: [] }) },
+    { status: 200, body: jsonBody({ status: false }) },
+  ]);
+
+  const { summary, calls } = await runProcessorScenario(store, fetchImpl);
+
+  assert.strictEqual(summary.notFound, 1);
+  assert.strictEqual(summary.notResolvedReportsInserted, 0);
+  assert.strictEqual(summary.failedDeferred, 0);
+  assert.deepStrictEqual(calls.finalizeNumber[0].records, []);
+});
+
+test("scenario: all technical failures keep the source retryable", async () => {
+  const store = createMockStore({
+    webhooks: ["https://w1.example.com", "https://w2.example.com"],
+    claimBatches: [[baseRow(1)], []],
+  });
+  const fetchImpl = makeFetch([
+    { status: 500, body: "first failure" },
+    { status: 500, body: "second failure" },
+  ]);
+
+  const { summary, calls } = await runProcessorScenario(store, fetchImpl);
+
+  assert.strictEqual(summary.failedDeferred, 1);
+  assert.strictEqual(summary.notFound, 0);
+  assert.strictEqual(summary.webhookFailures, 2);
+  assert.strictEqual(calls.finalizeNumber[0].allWebhooksSucceeded, false);
+  assert.deepStrictEqual(calls.finalizeNumber[0].records, []);
+});
+
+test("scenario: malformed response remains retryable", async () => {
+  const store = createMockStore({
+    webhooks: ["https://w1.example.com", "https://w2.example.com"],
+    claimBatches: [[baseRow(1)], []],
+  });
+  const fetchImpl = makeFetch([
+    { status: 200, body: jsonBody({ status: true, data: [{}] }) },
+    { status: 200, body: jsonBody({ status: false }) },
+  ]);
+
+  const { summary, calls } = await runProcessorScenario(store, fetchImpl);
+
+  assert.strictEqual(summary.failedDeferred, 1);
+  assert.strictEqual(summary.webhookFailures, 1);
+  assert.strictEqual(calls.finalizeNumber[0].allWebhooksSucceeded, false);
 });
 
 
