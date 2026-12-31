@@ -90,5 +90,76 @@ test("normalizeUccDate: no timezone conversion on offset", () => {
   assert.strictEqual(r.normalized, "15-06-2024 09:05:00");
 });
 
+test("normalizeUccDate: production MM/DD/YY samples are month-first", () => {
+  const samples = [
+    ["12/25/26", "25-12-2026 00:00:00"],
+    ["12/23/26", "23-12-2026 00:00:00"],
+    ["12/24/26", "24-12-2026 00:00:00"],
+    ["12/22/26", "22-12-2026 00:00:00"],
+    ["12/13/26", "13-12-2026 00:00:00"],
+    ["12/17/26", "17-12-2026 00:00:00"],
+    ["12/18/26", "18-12-2026 00:00:00"],
+  ];
+
+  for (const [input, expected] of samples) {
+    const result = normalizeUccDate(input);
+    assert.ok(result.valid, input);
+    assert.strictEqual(result.normalized, expected, input);
+  }
+
+  const withTime = normalizeUccDate("12/25/26 14:30:45");
+  assert.ok(withTime.valid);
+  assert.strictEqual(withTime.normalized, "25-12-2026 14:30:45");
+});
+
+test("normalizeUccDate: ambiguous slash dates preserve the year-width rule", () => {
+  const shortYear = normalizeUccDate("12/11/26");
+  assert.ok(shortYear.valid);
+  assert.strictEqual(shortYear.normalized, "11-12-2026 00:00:00");
+
+  const fourDigitYear = normalizeUccDate("12/11/2026");
+  assert.ok(fourDigitYear.valid);
+  assert.strictEqual(fourDigitYear.normalized, "12-11-2026 00:00:00");
+
+  const otherAmbiguous = normalizeUccDate("01/02/26");
+  assert.ok(otherAmbiguous.valid);
+  assert.strictEqual(otherAmbiguous.normalized, "02-01-2026 00:00:00");
+});
+
+test("normalizeUccDate: MM/DD/YY rejects invalid calendar dates and times", () => {
+  const cases = [
+    ["13/01/26", "invalid_month"],
+    ["00/10/26", "invalid_month"],
+    ["02/30/26", "invalid_day"],
+    ["04/31/26", "invalid_day"],
+    ["10/00/26", "invalid_day"],
+    ["12/25/26 25:00", "invalid_time"],
+  ];
+
+  for (const [input, reason] of cases) {
+    const result = normalizeUccDate(input);
+    assert.ok(!result.valid, input);
+    assert.strictEqual(result.reason, reason, input);
+  }
+});
+
+test("normalizeUccDate: MM/DD/YY validates leap years strictly", () => {
+  const leap = normalizeUccDate("02/29/24");
+  assert.ok(leap.valid);
+  assert.strictEqual(leap.normalized, "29-02-2024 00:00:00");
+
+  const nonLeap = normalizeUccDate("02/29/23");
+  assert.ok(!nonLeap.valid);
+  assert.strictEqual(nonLeap.reason, "invalid_day");
+
+  const centuryLeap = normalizeUccDate("02/29/00");
+  assert.ok(centuryLeap.valid);
+  assert.strictEqual(centuryLeap.normalized, "29-02-2000 00:00:00");
+
+  const centuryNonLeap = normalizeUccDate("02/29/01");
+  assert.ok(!centuryNonLeap.valid);
+  assert.strictEqual(centuryNonLeap.reason, "invalid_day");
+});
+
 
 

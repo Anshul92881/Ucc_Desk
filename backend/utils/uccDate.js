@@ -3,14 +3,16 @@
 // wall-clock components are preserved as supplied by the source record.
 //
 // Supported inputs:
+//   MM/DD/YY [HH:mm[:ss[.SSS]]] [AM|PM]
 //   DD-MM-YYYY [HH:mm[:ss[.SSS]]] [AM|PM]
 //   DD/MM/YYYY [HH:mm[:ss[.SSS]]] [AM|PM]
 //   DD.MM.YYYY [HH:mm[:ss[.SSS]]] [AM|PM]
 //   YYYY-MM-DD[THH:mm[:ss[.SSS]]][AM|PM][Z|±HH:mm]
 //   YYYY-MM-DD HH:mm[:ss[.SSS]] [AM|PM]
-// Slash/dot/hyphen day-first formats are interpreted as DD-MM-YYYY
-// (day-first, matching UCC imports). Two-digit years and unsupported or
-// ambiguous formats are rejected instead of guessed.
+// Slash dates with a two-digit year are explicitly month-first (MM/DD/YY).
+// Day-first slash/dot/hyphen formats require four-digit years. Two-digit
+// years are expanded to 2000-2099; other unsupported or ambiguous formats
+// are rejected instead of guessed.
 
 function pad2(value) {
   return String(value).padStart(2, "0");
@@ -45,6 +47,9 @@ const ISO_PATTERN =
 const DAY_FIRST_PATTERN =
   /^(\d{1,2})([-/.])(\d{1,2})\2(\d{4})(?:[ T](\d{1,2}):(\d{2})(?::(\d{2}))?(?:\.\d{1,6})?(?:\s*(AM|PM))?)?$/i;
 
+const MONTH_FIRST_SHORT_YEAR_PATTERN =
+  /^(\d{1,2})\/(\d{1,2})\/(\d{2})(?:[ T](\d{1,2}):(\d{2})(?::(\d{2}))?(?:\.\d{1,6})?(?:\s*(AM|PM))?)?$/i;
+
 function normalizeUccDate(value) {
   if (typeof value !== "string") {
     return invalid("missing_or_non_string");
@@ -74,19 +79,31 @@ function normalizeUccDate(value) {
     second = match[6] === undefined ? 0 : Number(match[6]);
     meridiem = match[7] ?? null;
   } else {
-    match = raw.match(DAY_FIRST_PATTERN);
+    match = raw.match(MONTH_FIRST_SHORT_YEAR_PATTERN);
 
-    if (!match) {
-      return invalid("unsupported_format");
+    if (match) {
+      month = Number(match[1]);
+      day = Number(match[2]);
+      year = 2000 + Number(match[3]);
+      hour = match[4] === undefined ? 0 : Number(match[4]);
+      minute = match[5] === undefined ? 0 : Number(match[5]);
+      second = match[6] === undefined ? 0 : Number(match[6]);
+      meridiem = match[7] ?? null;
+    } else {
+      match = raw.match(DAY_FIRST_PATTERN);
+
+      if (!match) {
+        return invalid("unsupported_format");
+      }
+
+      day = Number(match[1]);
+      month = Number(match[3]);
+      year = Number(match[4]);
+      hour = match[5] === undefined ? 0 : Number(match[5]);
+      minute = match[6] === undefined ? 0 : Number(match[6]);
+      second = match[7] === undefined ? 0 : Number(match[7]);
+      meridiem = match[8] ?? null;
     }
-
-    day = Number(match[1]);
-    month = Number(match[3]);
-    year = Number(match[4]);
-    hour = match[5] === undefined ? 0 : Number(match[5]);
-    minute = match[6] === undefined ? 0 : Number(match[6]);
-    second = match[7] === undefined ? 0 : Number(match[7]);
-    meridiem = match[8] ?? null;
   }
 
   if (year < 1) {

@@ -334,6 +334,53 @@ test("scenario 4/15: date formats flow through processor to webhook payload", as
   assert.strictEqual(bodies[1].uccDate, "31-12-2025 23:59:59");
 });
 
+test("scenario: MM/DD/YY dates are normalized in every webhook payload", async () => {
+  const samples = [
+    ["12/25/26", "25-12-2026 00:00:00"],
+    ["12/23/26", "23-12-2026 00:00:00"],
+    ["12/24/26", "24-12-2026 00:00:00"],
+    ["12/22/26", "22-12-2026 00:00:00"],
+    ["12/13/26", "13-12-2026 00:00:00"],
+    ["12/17/26", "17-12-2026 00:00:00"],
+    ["12/18/26", "18-12-2026 00:00:00"],
+  ];
+  const rows = samples.map(([date], index) => baseRow(index + 1, date));
+  const store = createMockStore({
+    webhooks: ["https://w1.example.com", "https://w2.example.com"],
+    claimBatches: [rows, []],
+  });
+  const requests = [];
+  const fetchImpl = (url, opts) => {
+    requests.push({ url, body: JSON.parse(opts.body) });
+    return Promise.resolve(new MockResponse(200, jsonBody({ status: true, data: [] })));
+  };
+
+  const { summary } = await runProcessorScenario(store, fetchImpl);
+
+  assert.strictEqual(summary.selected, rows.length);
+  assert.strictEqual(summary.invalidDates, 0);
+  assert.strictEqual(requests.length, rows.length * 2);
+
+  const expectedByNumber = new Map(
+    rows.map((row, index) => [row.mobile_number, samples[index][1]]),
+  );
+  const urls = new Set();
+
+  for (const request of requests) {
+    urls.add(request.url);
+    assert.ok(expectedByNumber.has(request.body.number));
+    assert.strictEqual(
+      request.body.uccDate,
+      expectedByNumber.get(request.body.number),
+    );
+  }
+
+  assert.deepStrictEqual([...urls].sort(), [
+    "https://w1.example.com",
+    "https://w2.example.com",
+  ]);
+});
+
 
 
 
