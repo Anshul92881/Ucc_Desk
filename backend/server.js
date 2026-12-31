@@ -82,14 +82,35 @@ let shuttingDown = false;
 async function start() {
   const schedulerConfig = loadWebhookSchedulerConfig();
 
-  await migrateSchema(pool);
+  console.log("[ucc-webhook] starting schema migration");
+  try {
+    await migrateSchema(pool);
+  } catch (error) {
+    console.error(
+      "[ucc-webhook] schema migration failed; scheduler will not start:",
+      error.message,
+    );
+    throw error;
+  }
+  console.log("[ucc-webhook] schema migration completed");
 
-  webhookRunner = createWebhookJobRunner({ pool });
-  app.locals.webhookRunner = webhookRunner;
-  schedulerTask = startWebhookScheduler({
-    runner: webhookRunner,
-    config: schedulerConfig,
-  });
+  try {
+    webhookRunner = createWebhookJobRunner({ pool });
+    app.locals.webhookRunner = webhookRunner;
+    console.log("[ucc-webhook] job runner initialized");
+
+    schedulerTask = startWebhookScheduler({
+      runner: webhookRunner,
+      config: schedulerConfig,
+    });
+    console.log("[ucc-webhook] scheduler initialization completed");
+  } catch (error) {
+    console.error(
+      "[ucc-webhook] scheduler initialization failed; server will not start:",
+      error.message,
+    );
+    throw error;
+  }
 
   server = app.listen(PORT, () => {
     console.log(`Server running on http://localhost:${PORT}`);

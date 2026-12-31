@@ -60,19 +60,19 @@ for v in MYSQL_ROOT_PASSWORD MYSQL_PASSWORD JWT_SECRET DB_PASSWORD; do
   esac
 done
 
-# ---- 5. Build images only if they are not already loaded ----
-# Approach A (recommended): images are prebuilt locally and loaded via
-# `docker load`; nothing is built on the server. Approach B: images are
-# missing, so build them from the source tree.
+# ---- 5. Build images when source is available or images are missing ----
+# Approach A (deployment-only package): use prebuilt images loaded via
+# `docker load`. Approach B (source tree): always rebuild so a stale existing
+# image cannot hide newly added backend files such as the UCC processors.
 missing_images=()
 for img in uccdesk/backend:latest uccdesk/frontend:latest; do
   if ! docker image inspect "$img" >/dev/null 2>&1; then missing_images+=("$img"); fi
 done
-if [[ ${#missing_images[@]} -gt 0 ]]; then
-  log "Images missing (${missing_images[*]}); building from source..."
+if [[ -f ../backend/Dockerfile || ${#missing_images[@]} -gt 0 ]]; then
+  log "Building images from the available source..."
   docker compose build
 else
-  log "Images already loaded; skipping build (Approach A)."
+  log "Images already loaded; using prebuilt images (Approach A)."
 fi
 
 # ---- 6. Start the application ----

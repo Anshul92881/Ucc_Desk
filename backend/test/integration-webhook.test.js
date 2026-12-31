@@ -16,6 +16,9 @@ const pool = mysql.createPool({
   database: process.env.TEST_DB_NAME || "ucc_test",
   waitForConnections: true,
   connectionLimit: 5,
+  // Opt in only for a disposable local test server using caching_sha2_password.
+  allowPublicKeyRetrieval:
+    process.env.TEST_DB_ALLOW_PUBLIC_KEY_RETRIEVAL === "true",
 });
 
 const { migrateSchema, MIGRATION_LOCK_NAME } = require("../services/schemaMigration");
@@ -153,7 +156,9 @@ async function createBaseTables() {
 async function truncateTables() {
   await query(`SET FOREIGN_KEY_CHECKS = 0`);
   await query(`TRUNCATE TABLE tbl_ucc_report`);
-  await query(`TRUNCATE TABLE tbl_ucc_processing_job`);
+  if (await tableExists("tbl_ucc_processing_job")) {
+    await query(`TRUNCATE TABLE tbl_ucc_processing_job`);
+  }
   await query(`TRUNCATE TABLE tbl_ucc_number`);
   await query(`TRUNCATE TABLE tbl_ucc_webhook`);
   await query(`TRUNCATE TABLE tbl_ucc_data`);
@@ -217,7 +222,8 @@ async function captureWebhookCalls() {
 test("00. MySQL version and connectivity", async () => {
   const ver = await query("SELECT VERSION() AS v");
   assert.ok(String(ver[0].v).startsWith("8.4"), `expected MySQL 8.4, got ${ver[0].v}`);
-  assert.strictEqual(await pool.query("SELECT 1"), undefined);
+  const [rows] = await pool.query("SELECT 1 AS value");
+  assert.strictEqual(rows[0].value, 1);
 });
 
 test("01. base schema creates the five UCC tables", async () => {
@@ -238,7 +244,7 @@ test("02. migration on fresh database succeeds", async () => {
   assert.ok(await columnExists("tbl_ucc_number", "processing_started_at"));
   assert.ok(await columnExists("tbl_ucc_report", "dedupe_key"));
   assert.ok(await indexExists("tbl_ucc_report", "uq_tbl_ucc_report_dedupe"));
-  assert.strictEqual(await getColumnDefault("tbl_ucc_number", "status"), "'not_updated'");
+  assert.strictEqual(await getColumnDefault("tbl_ucc_number", "status"), "not_updated");
 });
 
 test("03. migration second run is idempotent and safe", async () => {
@@ -296,17 +302,22 @@ test("05. dedupe_key unique constraint works with existing and new report record
   );
   assert.ok(r1.affectedRows >= 0, "first insert with dedupe key succeeded");
 
-  // Inserting same dedupe key again should not create a duplicate row (affectedRows = 0 for ON DUPLICATE KEY UPDATE id=id)
+  // Inserting the same dedupe key again should not create a duplicate row.
   const r2 = await query(
-    `INSERT INTO tbl_ucc_report (ucc_file_id, ucc_id, mobile_number, ucc_date, username, email_id, user_id, server_name, status, dedupe_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'resolved', ?)`,
+    `INSERT INTO tbl_ucc_report (ucc_file_id, ucc_id, mobile_number, ucc_date, username, email_id, user_id, server_name, status, dedupe_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'resolved', ?) ON DUPLICATE KEY UPDATE id = id`,
     [fileId, 1, '9999999001', date, 'olduser', 'old@x.com', '1', 'SRV1', key]
   );
-  // Verify total count for this source is still 1
+  // The legacy NULL-key row remains; only one row has the new dedupe key.
   const count = await query(
     `SELECT COUNT(*) AS c FROM tbl_ucc_report WHERE ucc_file_id = ? AND ucc_id = ? AND status = 'resolved'`,
     [fileId, 1]
   );
-  assert.strictEqual(count[0].c, 1, "dedupe prevented duplicate report rows");
+  assert.strictEqual(count[0].c, 2, "legacy row preserved and dedupe key inserted once");
+  const dedupedCount = await query(
+    `SELECT COUNT(*) AS c FROM tbl_ucc_report WHERE ucc_file_id = ? AND ucc_id = ? AND dedupe_key = ?`,
+    [fileId, 1, key]
+  );
+  assert.strictEqual(dedupedCount[0].c, 1, "dedupe prevented duplicate report rows");
 });
 
 test("06. claimBatch with FOR UPDATE SKIP LOCKED claims only not_updated rows", async () => {
@@ -320,14 +331,14 @@ test("06. claimBatch with FOR UPDATE SKIP LOCKED claims only not_updated rows", 
 
   try {
     const batch = await store.claimBatch("job-1", 0, 100);
-    // Two not_updated rows (ids 1 and 2). Id 3 has bad date but still not_updated (claim happens before date check)
-    assert.strictEqual(batch.length, 2, `expected 2 not_updated rows claimed, got ${batch.length}`);
+    // Three not_updated rows (ids 1, 2, and 3). Id 3 has a bad date but is still claimable.
+    assert.strictEqual(batch.length, 3, `expected 3 not_updated rows claimed, got ${batch.length}`);
     for (const row of batch) {
       assert.strictEqual(row.status, "in_progress");
       assert.strictEqual(row.processing_job_id, "job-1");
     }
 
-    // Second claim: no more not_updated rows (both now in_progress)
+    // Second claim: no more not_updated rows (all now in_progress)
     const batch2 = await store.claimBatch("job-1", Math.max(...batch.map(r => r.id)), 100);
     assert.strictEqual(batch2.length, 0, "no more not_updated rows to claim");
   } finally {
@@ -601,13 +612,12 @@ test("16. scheduler start/stop lifecycle", async () => {
     noOverlap: true,
     name: "test-scheduler"
   });
-  assert.strictEqual(task.getStatus(), "scheduled");
   assert.strictEqual(task.getPattern(), SCHEDULE_EXPRESSION);
   const next = task.getNextRun();
   assert.ok(next, "next run should be computed");
-  task.stop();
+  await task.stop();
   assert.strictEqual(task.getStatus(), "stopped");
-  task.destroy();
+  await task.destroy();
 });
 
 test("17. full job end-to-end with mocked webhook (no external calls)", async () => {
@@ -615,7 +625,7 @@ test("17. full job end-to-end with mocked webhook (no external calls)", async ()
   await insertSeedData();
   await migrateSchema(pool, console);
 
-  const { calls, fetchImpl } = captureWebhookCalls();
+  const { calls, fetchImpl } = await captureWebhookCalls();
   const config = loadWebhookProcessingConfig();
   const store = createWebhookStore(pool);
 

@@ -60,15 +60,15 @@ test("scheduler config: default schedule is enabled at 22:00 Asia/Kolkata", (t) 
 
 test("scheduler config: custom cron expression is used", (t) => {
   const config = loadWebhookSchedulerConfig({
-    WEBHOOK_SCHEDULE_CRON: "*/15 * * * *",
+    WEBHOOK_SCHEDULE_CRON: "*/2 * * * *",
   });
   const task = trackTask(
     t,
     startWebhookScheduler({ runner, config, logger: captureLogger() }),
   );
 
-  assert.equal(config.scheduleCron, "*/15 * * * *");
-  assert.equal(task.getPattern(), "*/15 * * * *");
+  assert.equal(config.scheduleCron, "*/2 * * * *");
+  assert.equal(task.getPattern(), "*/2 * * * *");
 });
 
 test("scheduler config: custom timezone is used for the next run", (t) => {
