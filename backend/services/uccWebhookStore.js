@@ -196,7 +196,7 @@ function createWebhookStore(pool) {
         await connection.beginTransaction();
 
         const [sourceRows] = await connection.execute(
-          `SELECT id, ucc_file_id, mobile_number, ucc_date, status, processing_job_id
+          `SELECT id, ucc_file_id, did_number, mobile_number, ucc_date, status, processing_job_id
            FROM tbl_ucc_number
            WHERE id = ?
            FOR UPDATE`,
@@ -220,6 +220,8 @@ function createWebhookStore(pool) {
 
         let insertedNotResolved = 0;
 
+        // did_number is the DNID source. Duplicate retries only fill a missing
+        // DNID; they never overwrite an existing report's value.
         for (const record of records) {
           const dedupeKey = buildReportDedupeKey(
             source,
@@ -229,20 +231,24 @@ function createWebhookStore(pool) {
 
           const [result] = await connection.execute(
             `INSERT INTO tbl_ucc_report
-               (ucc_file_id, ucc_id, mobile_number, ucc_date,
+               (ucc_file_id, ucc_id, mobile_number, dnid, ucc_date,
                 username, email_id, user_id, server_name, status, dedupe_key)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'not_resolved', ?)
-             ON DUPLICATE KEY UPDATE id = id`,
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'not_resolved', ?)
+             ON DUPLICATE KEY UPDATE
+               id = id,
+               dnid = COALESCE(dnid, ?)`,
             [
               source.ucc_file_id,
               source.id,
               source.mobile_number,
+              source.did_number ?? null,
               normalizedDate,
               record.username,
               record.emailid,
               record.userId,
               record.servernumber,
               dedupeKey,
+              source.did_number ?? null,
             ],
           );
 

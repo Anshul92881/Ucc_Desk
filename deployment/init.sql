@@ -30,7 +30,7 @@ CREATE TABLE IF NOT EXISTS tbl_ucc_data (
 CREATE TABLE IF NOT EXISTS tbl_ucc_number (
   id INT AUTO_INCREMENT PRIMARY KEY,
   ucc_file_id INT NOT NULL,
-  did_number VARCHAR(100),
+  did_number VARCHAR(20),
   mobile_number VARCHAR(100),
   start_date VARCHAR(100),
   unique_ref_no VARCHAR(100),
@@ -50,6 +50,7 @@ CREATE TABLE IF NOT EXISTS tbl_ucc_report (
   ucc_file_id INT NOT NULL,
   ucc_id INT NOT NULL,
   mobile_number VARCHAR(100),
+  dnid VARCHAR(20) NULL,
   ucc_date VARCHAR(100),
   username VARCHAR(100),
   email_id VARCHAR(100),

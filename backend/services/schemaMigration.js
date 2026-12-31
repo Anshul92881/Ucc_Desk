@@ -1,6 +1,7 @@
 // Idempotent, additive schema migration for daily UCC webhook processing.
-// Runs automatically on backend startup; only adds columns/tables/indexes and
-// updates the status column default. Existing rows are never modified here.
+// Runs automatically on backend startup; only adds columns/tables/indexes,
+// updates the status column default, and backfills the new report dnid column.
+// No other existing report values are modified.
 
 const MIGRATION_LOCK_NAME = "ucc_desk_schema_migration";
 
@@ -83,6 +84,23 @@ async function migrateSchema(pool, logger = console) {
           "ALTER TABLE tbl_ucc_report ADD COLUMN dedupe_key VARCHAR(64) NULL",
         );
       }
+
+      if (!(await columnExists(connection, "tbl_ucc_report", "dnid"))) {
+        await connection.query(
+          "ALTER TABLE tbl_ucc_report ADD COLUMN dnid VARCHAR(20) NULL",
+        );
+      }
+
+      // ucc_id references tbl_ucc_number.id. Also match ucc_file_id so a
+      // malformed or legacy report can never be backfilled from another file.
+      await connection.query(
+        `UPDATE tbl_ucc_report r
+         INNER JOIN tbl_ucc_number n
+           ON n.id = r.ucc_id
+          AND n.ucc_file_id = r.ucc_file_id
+         SET r.dnid = n.did_number
+         WHERE r.dnid IS NULL`,
+      );
 
       if (
         !(await indexExists(

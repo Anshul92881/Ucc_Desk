@@ -111,7 +111,7 @@ async function createBaseTables() {
     CREATE TABLE IF NOT EXISTS tbl_ucc_number (
       id INT AUTO_INCREMENT PRIMARY KEY,
       ucc_file_id INT NOT NULL,
-      did_number VARCHAR(100),
+      did_number VARCHAR(20),
       mobile_number VARCHAR(100),
       start_date VARCHAR(100),
       unique_ref_no VARCHAR(100),
@@ -133,6 +133,7 @@ async function createBaseTables() {
       ucc_file_id INT NOT NULL,
       ucc_id INT NOT NULL,
       mobile_number VARCHAR(100),
+      dnid VARCHAR(20) NULL,
       ucc_date VARCHAR(100),
       username VARCHAR(100),
       email_id VARCHAR(100),
@@ -175,12 +176,12 @@ async function insertSeedData() {
   const fileId = (await query(`SELECT LAST_INSERT_ID() AS id`))[0].id;
 
   await query(
-    `INSERT INTO tbl_ucc_number (ucc_file_id, mobile_number, ucc_date, status) VALUES
-     (?, '9999999001', '01-01-2026', 'not_updated'),
-     (?, '9999999002', '2026-01-02', 'not_updated'),
-     (?, '9999999003', 'bad-date', 'not_updated'),
-     (?, '9999999004', '15-06-2024', 'in_progress'),
-     (?, '9999999005', '31-12-2025', 'updated')`,
+    `INSERT INTO tbl_ucc_number (ucc_file_id, did_number, mobile_number, ucc_date, status) VALUES
+     (?, 'DNID001', '9999999001', '01-01-2026', 'not_updated'),
+     (?, 'DNID002', '9999999002', '2026-01-02', 'not_updated'),
+     (?, NULL, '9999999003', 'bad-date', 'not_updated'),
+     (?, 'DNID004', '9999999004', '15-06-2024', 'in_progress'),
+     (?, 'DNID005', '9999999005', '31-12-2025', 'updated')`,
     [fileId, fileId, fileId, fileId, fileId]
   );
 
@@ -313,7 +314,15 @@ test("02. migration on fresh database succeeds", async () => {
   assert.ok(await columnExists("tbl_ucc_number", "processing_job_id"));
   assert.ok(await columnExists("tbl_ucc_number", "processing_started_at"));
   assert.ok(await columnExists("tbl_ucc_report", "dedupe_key"));
+  assert.ok(await columnExists("tbl_ucc_report", "dnid"));
   assert.ok(await indexExists("tbl_ucc_report", "uq_tbl_ucc_report_dedupe"));
+  const dnidColumn = await query(
+    `SELECT COLUMN_TYPE, IS_NULLABLE FROM information_schema.COLUMNS
+     WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'tbl_ucc_report'
+       AND COLUMN_NAME = 'dnid'`,
+  );
+  assert.strictEqual(dnidColumn[0].COLUMN_TYPE, "varchar(20)");
+  assert.strictEqual(dnidColumn[0].IS_NULLABLE, "YES");
   assert.strictEqual(await getColumnDefault("tbl_ucc_number", "status"), "not_updated");
 });
 
@@ -324,6 +333,7 @@ test("03. migration second run is idempotent and safe", async () => {
   assert.ok(await tableExists("tbl_ucc_processing_job"));
   assert.ok(await columnExists("tbl_ucc_number", "processing_job_id"));
   assert.ok(await columnExists("tbl_ucc_report", "dedupe_key"));
+  assert.ok(await columnExists("tbl_ucc_report", "dnid"));
 });
 
 test("04. migration on database with existing records does not modify them", async () => {
@@ -540,6 +550,7 @@ test("10. report inserts and source status updates are atomic", async () => {
     assert.strictEqual(reports.length, 1);
     assert.strictEqual(reports[0].username, "alice");
     assert.strictEqual(reports[0].status, "not_resolved");
+    assert.strictEqual(reports[0].dnid, "DNID001");
     assert.ok(reports[0].dedupe_key, "dedupe_key populated");
   } finally {
     await lease.release();
@@ -575,6 +586,10 @@ test("11. partial webhook success followed by retry does not duplicate reports",
     let count = await query(`SELECT COUNT(*) AS c FROM tbl_ucc_report WHERE ucc_id = ?`, [row.id]);
     assert.strictEqual(count[0].c, 1);
 
+    // Simulate a legacy row with a missing DNID; duplicate processing must fill
+    // it without creating another report row.
+    await query(`UPDATE tbl_ucc_report SET dnid = NULL WHERE ucc_id = ?`, [row.id]);
+
     // Re-claim the same row (simulating a retry scenario where status was reset)
     // Reset status to not_updated to simulate retry
     await query(`UPDATE tbl_ucc_number SET status = 'not_updated', processing_job_id = NULL, processing_started_at = NULL WHERE id = ?`, [row.id]);
@@ -594,6 +609,9 @@ test("11. partial webhook success followed by retry does not duplicate reports",
     assert.strictEqual(r2.outcome, "updated");
     count = await query(`SELECT COUNT(*) AS c FROM tbl_ucc_report WHERE ucc_id = ?`, [row.id]);
     assert.strictEqual(count[0].c, 1, "retry did not duplicate report rows");
+    const reports = await query(`SELECT dnid, status FROM tbl_ucc_report WHERE ucc_id = ?`, [row.id]);
+    assert.strictEqual(reports[0].dnid, "DNID002");
+    assert.strictEqual(reports[0].status, "not_resolved");
   } finally {
     await lease.release();
   }
@@ -770,12 +788,13 @@ test("18. false plus records inserts not_resolved and updates source", async () 
   );
 
   const reports = await query(
-    "SELECT ucc_id, status FROM tbl_ucc_report WHERE ucc_id = ?",
+    "SELECT ucc_id, status, dnid FROM tbl_ucc_report WHERE ucc_id = ?",
     [endpoints.numberId],
   );
   assert.strictEqual(reports.length, 1);
   assert.strictEqual(reports[0].ucc_id, endpoints.numberId);
   assert.strictEqual(reports[0].status, "not_resolved");
+  assert.strictEqual(reports[0].dnid, "DNID001");
 });
 
 test("19. multiple true responses insert every record as not_resolved", async () => {
@@ -807,12 +826,13 @@ test("19. multiple true responses insert every record as not_resolved", async ()
   );
 
   const reports = await query(
-    "SELECT ucc_id, status FROM tbl_ucc_report WHERE ucc_id = ?",
+    "SELECT ucc_id, status, dnid FROM tbl_ucc_report WHERE ucc_id = ?",
     [endpoints.numberId],
   );
   assert.strictEqual(reports.length, 2);
   assert.ok(reports.every((report) => report.status === "not_resolved"));
   assert.ok(reports.every((report) => report.ucc_id === endpoints.numberId));
+  assert.ok(reports.every((report) => report.dnid === "DNID001"));
 });
 
 test("20. all false responses insert no reports and mark not_found", async () => {
@@ -966,11 +986,12 @@ test("24. retry after partial failure deduplicates report rows", async () => {
   );
 
   const reports = await query(
-    "SELECT status FROM tbl_ucc_report WHERE ucc_id = ?",
+    "SELECT status, dnid FROM tbl_ucc_report WHERE ucc_id = ?",
     [endpoints.numberId],
   );
   assert.strictEqual(reports.length, 1);
   assert.strictEqual(reports[0].status, "not_resolved");
+  assert.strictEqual(reports[0].dnid, "DNID001");
 });
 
 test("25. no configured webhooks leaves business statuses unchanged", async () => {
@@ -1037,6 +1058,105 @@ test("26. processing never marks report rows resolved", async () => {
     (await query("SELECT * FROM tbl_ucc_report WHERE ucc_id = ? AND status = 'resolved'", [endpoints.numberId])).length,
     0,
   );
+});
+
+test("27. DNID backfill uses the verified relationship and preserves nulls", async () => {
+  await truncateTables();
+  await insertSeedData();
+  await migrateSchema(pool, console);
+
+  const fileId = (await query("SELECT id FROM tbl_ucc_data ORDER BY id LIMIT 1"))[0].id;
+  const numbers = await query(
+    "SELECT id, ucc_file_id, did_number FROM tbl_ucc_number ORDER BY id",
+  );
+  const [first, second, nullNumber] = numbers;
+
+  await query(
+    `INSERT INTO tbl_ucc_data (ucc_name, file_name, file_path, status, uploaded_count)
+     VALUES (?, ?, ?, 'completed', 1)`,
+    ["Other File", "other.xlsx", "uploads/other.xlsx"],
+  );
+  const otherFileId = (await query("SELECT LAST_INSERT_ID() AS id"))[0].id;
+
+  async function insertReport(uccFileId, uccId, dnid) {
+    const [result] = await pool.execute(
+      `INSERT INTO tbl_ucc_report
+         (ucc_file_id, ucc_id, mobile_number, dnid, ucc_date, username,
+          email_id, user_id, server_name, status)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'not_resolved')`,
+      [uccFileId, uccId, "9999999001", dnid, "01-01-2026 00:00:00", "user", "u@x.com", "1", "S1"],
+    );
+    return result.insertId;
+  }
+
+  const correctFirstId = await insertReport(fileId, first.id, null);
+  const correctSecondId = await insertReport(fileId, second.id, null);
+  const nullSourceId = await insertReport(fileId, nullNumber.id, null);
+  const mismatchedFileId = await insertReport(otherFileId, first.id, null);
+  const existingValueId = await insertReport(fileId, first.id, "KEEP");
+
+  await migrateSchema(pool, console);
+
+  const rows = await query("SELECT id, dnid FROM tbl_ucc_report");
+  const byId = new Map(rows.map((row) => [row.id, row.dnid]));
+  assert.strictEqual(byId.get(correctFirstId), "DNID001");
+  assert.strictEqual(byId.get(correctSecondId), "DNID002");
+  assert.strictEqual(byId.get(nullSourceId), null);
+  assert.strictEqual(byId.get(mismatchedFileId), null);
+  assert.strictEqual(byId.get(existingValueId), "KEEP");
+});
+
+test("28. new reports propagate each source DNID without cross-association", async () => {
+  await truncateTables();
+  await insertSeedData();
+  await migrateSchema(pool, console);
+
+  const store = createWebhookStore(pool);
+  const lease = await store.tryAcquireJobLock();
+  assert.ok(lease);
+
+  try {
+    const batch = await store.claimBatch("job-dnid-multiple", 0, 100);
+    const rows = ["9999999001", "9999999002", "9999999003"].map((number) => {
+      const row = batch.find((candidate) => candidate.mobile_number === number);
+      assert.ok(row, `missing seeded number ${number}`);
+      return row;
+    });
+
+    for (const row of rows) {
+      const record = {
+        userId: String(row.id),
+        username: `user${row.id}`,
+        emailid: `user${row.id}@x.com`,
+        servernumber: `S${row.id}`,
+        number: row.mobile_number,
+      };
+      const result = await store.finalizeNumber({
+        jobId: "job-dnid-multiple",
+        row,
+        normalizedDate: "01-01-2026 00:00:00",
+        records: [record],
+        allWebhooksSucceeded: true,
+      });
+      assert.strictEqual(result.outcome, "updated");
+    }
+
+    const reports = await query("SELECT ucc_id, dnid FROM tbl_ucc_report");
+    assert.strictEqual(reports.length, 3);
+    const bySource = new Map(reports.map((report) => [report.ucc_id, report.dnid]));
+    assert.strictEqual(bySource.get(rows[0].id), "DNID001");
+    assert.strictEqual(bySource.get(rows[1].id), "DNID002");
+    assert.strictEqual(bySource.get(rows[2].id), null);
+
+    const sources = await query("SELECT id, did_number FROM tbl_ucc_number");
+    for (const report of reports) {
+      const source = sources.find((candidate) => candidate.id === report.ucc_id);
+      assert.ok(source);
+      assert.strictEqual(report.dnid, source.did_number);
+    }
+  } finally {
+    await lease.release();
+  }
 });
 
 // Teardown: close pool after all tests

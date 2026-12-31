@@ -279,9 +279,10 @@ start.
 - `ucc_date` (VARCHAR) is normalized to exactly `DD-MM-YYYY HH:mm:ss` with no
   timezone conversion; invalid dates are logged, not sent, and left retryable.
 - `status: true` with records → every returned record is inserted into
-  `tbl_ucc_report` with `status='not_resolved'`; processing never automatically
-  marks these rows `resolved`. If all webhooks succeed and at least one returned
-  records, the source is marked `status='updated'`.
+  `tbl_ucc_report` with `status='not_resolved'` and `dnid` copied from the
+  source number's `did_number`; processing never automatically marks these rows
+  `resolved`. If all webhooks succeed and at least one returned records, the
+  source is marked `status='updated'`.
 - `status: false` is a valid no-match response for every webhook. Valid no-match
   responses insert no report rows; if every webhook returns no matches and there
   are no technical failures, the source is marked `status='not_found'`.
@@ -295,11 +296,15 @@ and only adds:
 - table `tbl_ucc_processing_job` (durable job log),
 - columns `processing_job_id`, `processing_started_at` on `tbl_ucc_number`,
 - column `dedupe_key` (unique) on `tbl_ucc_report`,
+- nullable `dnid VARCHAR(20)` on `tbl_ucc_report`, populated from
+  `tbl_ucc_number.did_number`,
 - the `tbl_ucc_number.status` default → `not_updated` (fresh installs via
   `init.sql`; existing deployments via the migration).
 
-Nothing is dropped, no existing rows are modified, and `tbl_ucc_number.status`
-keeps accepting `pending` values already in the table.
+The migration backfills only NULL `dnid` values using both `ucc_id = number.id`
+and matching `ucc_file_id`; it does not guess associations or modify other
+report values. Nothing is dropped, and `tbl_ucc_number.status` keeps accepting
+`pending` values already in the table.
 
 `deployment/init.sql` was updated so fresh installations default
 `tbl_ucc_number.status` to `not_updated`.
