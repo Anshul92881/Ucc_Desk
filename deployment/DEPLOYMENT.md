@@ -292,7 +292,7 @@ start.
 
 ### Schema migration (additive, safe)
 A startup migration (`services/schemaMigration.js`) runs on every backend boot
-and only adds:
+and performs these additive changes and the DNID backfill:
 - table `tbl_ucc_processing_job` (durable job log),
 - columns `processing_job_id`, `processing_started_at` on `tbl_ucc_number`,
 - column `dedupe_key` (unique) on `tbl_ucc_report`,
