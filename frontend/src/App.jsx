@@ -146,10 +146,6 @@ function App() {
           <Route path="/ucc-upload" element={<UccUpload />} />
           <Route path="/ucc-report" element={<UccReport />} />
 
-          <Route
-            path="/ucc/report/complaints"
-            element={<UccReportComplaints />}
-          />
           <Route path="/webhook" element={<UccWebhook />} />
 
           <Route
@@ -160,6 +156,11 @@ function App() {
           <Route
             path="/ucc/resolved/:id"
             element={<UccRecords resolvedOnly />}
+          />
+
+          <Route
+            path="/ucc/unresolved/:id"
+            element={<UccRecords unresolvedOnly />}
           />
 
           <Route

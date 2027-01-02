@@ -509,6 +509,22 @@ function UccUpload() {
                     </button>
                   )}
                 </Column>
+
+                <Column
+                  title="Unresolved"
+                  data="id"
+                  options={{ orderable: false, searchable: false }}
+                >
+                  {(id) => (
+                    <button
+                      type="button"
+                      onClick={() => navigate(`/ucc/unresolved/${id}`)}
+                      className="inline-flex items-center gap-2 rounded-lg border border-slate-200 px-3 py-1.5 text-sm font-medium text-slate-700 hover:border-amber-300 hover:bg-amber-50 hover:text-amber-700"
+                    >
+                      <Eye size={16} /> View
+                    </button>
+                  )}
+                </Column>
               </DataTable>
             )}
           </div>

@@ -155,6 +155,53 @@ async function uploadUccFile(req, res) {
       });
     }
 
+    // Extract complaint numbers
+    const complaintNumbers = records.map((row) => row[1]);
+
+    // Check duplicate complaint numbers within Excel
+    const uniqueNumbers = new Set();
+    const duplicateNumbers = new Set();
+
+    for (const number of complaintNumbers) {
+      if (uniqueNumbers.has(number)) {
+        duplicateNumbers.add(number);
+      }
+
+      uniqueNumbers.add(number);
+    }
+
+    if (duplicateNumbers.size > 0) {
+      return res.status(400).json({
+        message: `Duplicate complaint numbers in Excel: ${[
+          ...duplicateNumbers,
+        ].join(", ")}`,
+      });
+    }
+
+    // Check complaint numbers already available in database
+    const batchSize = 1000;
+
+    for (let i = 0; i < complaintNumbers.length; i += batchSize) {
+      const batch = complaintNumbers.slice(i, i + batchSize);
+
+      const placeholders = batch.map(() => "?").join(",");
+
+      const [existingNumbers] = await pool.execute(
+        `SELECT DISTINCT mobile_number
+         FROM tbl_ucc_number
+         WHERE mobile_number IN (${placeholders})`,
+        batch,
+      );
+
+      if (existingNumbers.length > 0) {
+        return res.status(409).json({
+          message: `Complaint numbers already exist: ${existingNumbers
+            .map((row) => row.mobile_number)
+            .join(", ")}`,
+        });
+      }
+    }
+
     // Create uploads directory
     await fs.mkdir(uploadDirectory, {
       recursive: true,
@@ -256,9 +303,10 @@ async function uploadUccFile(req, res) {
       await fs.unlink(savedPath).catch(console.error);
     }
 
+    // Handle duplicate database entries
     if (error.code === "ER_DUP_ENTRY") {
       return res.status(409).json({
-        message: "Duplicate UCC data",
+        message: "UCC name or complaint number already exists",
       });
     }
 
@@ -407,6 +455,47 @@ async function getResolvedUccNumbers(req, res) {
   }
 }
 
+// 6. Get unresolved complaints
+async function getUnresolvedUccNumbers(req, res) {
+  try {
+    const { id } = req.params;
+
+    const [rows] = await pool.execute(
+      `SELECT
+          r.id,
+          r.ucc_file_id,
+          r.ucc_id,
+          r.mobile_number,
+          r.ucc_date,
+          n.complaint_id,
+          r.username,
+          r.email_id,
+          r.user_id,
+          r.server_name,
+          r.status
+       FROM tbl_ucc_report r
+
+       LEFT JOIN tbl_ucc_number n
+         ON r.ucc_id = n.id
+         AND r.ucc_file_id = n.ucc_file_id
+
+       WHERE r.ucc_file_id = ?
+         AND r.status = 'not_resolved'
+
+       ORDER BY r.id DESC`,
+      [id],
+    );
+
+    return res.json(rows);
+  } catch (error) {
+    console.error("Unresolved complaints error:", error.message);
+
+    return res.status(500).json({
+      message: "Unable to load unresolved complaints",
+    });
+  }
+}
+
 // Export controllers
 module.exports = {
   uploadUccFile,
@@ -414,4 +503,5 @@ module.exports = {
   downloadUccFile,
   getUccNumbers,
   getResolvedUccNumbers,
+  getUnresolvedUccNumbers,
 };

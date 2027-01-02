@@ -9,6 +9,7 @@ const {
   downloadUccFile,
   getUccNumbers,
   getResolvedUccNumbers,
+  getUnresolvedUccNumbers,
 } = require("../controller/uccUploadController");
 
 const router = express.Router();
@@ -36,6 +37,9 @@ router.get("/files/:id/numbers", authenticateToken, getUccNumbers);
 
 // Get resolved complaints
 router.get("/files/:id/resolved", authenticateToken, getResolvedUccNumbers);
+
+// Get unresolved complaints
+router.get("/files/:id/unresolved", authenticateToken, getUnresolvedUccNumbers);
 
 // Handle Multer errors
 router.use((error, req, res, next) => {

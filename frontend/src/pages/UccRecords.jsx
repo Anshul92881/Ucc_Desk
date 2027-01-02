@@ -64,7 +64,8 @@ function statusClass(status) {
   if (["failed", "error", "rejected"].includes(value))
     return "bg-red-50 text-red-700 ring-red-200";
 
-  return "bg-slate-100 text-slate-700 ring-slate-200";
+  if (["pending", "in_progress", "not_resolved"].includes(value))
+    return "bg-amber-50 text-amber-700 ring-amber-200";
 }
 
 // Format status
@@ -81,8 +82,19 @@ function renderStatus(value, type) {
   return `<span class="inline-block whitespace-nowrap rounded-full px-2.5 py-1 text-xs font-medium ring-1 ring-inset ${statusClass(status)}">${DtCore.util.escapeHtml(label)}</span>`;
 }
 
-export default function UccRecords({ resolvedOnly = false }) {
+export default function UccRecords({
+  resolvedOnly = false,
+  unresolvedOnly = false,
+}) {
   const { id } = useParams();
+
+  const recordType = unresolvedOnly
+    ? "unresolved"
+    : resolvedOnly
+      ? "resolved"
+      : "numbers";
+
+  const reportMode = resolvedOnly || unresolvedOnly;
 
   const [rows, setRows] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -99,9 +111,7 @@ export default function UccRecords({ resolvedOnly = false }) {
 
       try {
         // Select API based on page
-        const endpoint = resolvedOnly
-          ? `${API}/files/${encodeURIComponent(id)}/resolved`
-          : `${API}/files/${encodeURIComponent(id)}/numbers`;
+        const endpoint = `${API}/files/${encodeURIComponent(id)}/${recordType}`;
 
         const response = await fetch(endpoint, {
           headers: {
@@ -147,7 +157,7 @@ export default function UccRecords({ resolvedOnly = false }) {
     load();
 
     return () => controller.abort();
-  }, [id, resolvedOnly]);
+  }, [id, recordType]);
 
   // Common columns
   const columns = [
@@ -172,7 +182,7 @@ export default function UccRecords({ resolvedOnly = false }) {
   ];
 
   // Additional columns for resolved complaints
-  if (resolvedOnly) {
+  if (reportMode) {
     columns.push(
       {
         title: "Username",
@@ -223,7 +233,11 @@ export default function UccRecords({ resolvedOnly = false }) {
         </Link>
 
         <h1 className="text-2xl font-bold tracking-tight text-slate-900 sm:text-3xl">
-          {resolvedOnly ? "Resolved Complaints" : "All Complaints"}
+          {unresolvedOnly
+            ? "Unresolved Complaints"
+            : resolvedOnly
+              ? "Resolved Complaints"
+              : "All Complaints"}
         </h1>
 
         <p className="mt-1 text-sm text-slate-500">UCC file #{id}</p>
@@ -255,7 +269,7 @@ export default function UccRecords({ resolvedOnly = false }) {
               </p>
             ) : (
               <DataTable
-                key={`${id}-${resolvedOnly}`}
+                key={`${id}-${recordType}`}
                 data={rows}
                 columns={columns}
                 className="w-full"
@@ -270,15 +284,17 @@ export default function UccRecords({ resolvedOnly = false }) {
                         {
                           extend: "excelHtml5",
                           text: "Export Excel",
-                          filename: `UCC_${resolvedOnly ? "Resolved" : "Numbers"}_${id}`,
+                          filename: `UCC_${recordType}_${id}`,
                         },
                       ],
                     },
                   },
                   language: {
-                    emptyTable: resolvedOnly
-                      ? "No resolved complaints found"
-                      : "No complaints found",
+                    emptyTable: unresolvedOnly
+                      ? "No unresolved complaints found"
+                      : resolvedOnly
+                        ? "No resolved complaints found"
+                        : "No complaints found",
                     search: "Search:",
                     searchPlaceholder: "Search complaints",
                   },
