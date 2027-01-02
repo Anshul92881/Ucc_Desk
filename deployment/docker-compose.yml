@@ -1,0 +1,124 @@
+# ---------------------------------------------------------------------------
+# UCC Desk — Production Docker Compose
+# Services: frontend, backend, mysql (internal network only).
+# Compose project name: uccdesk (keeps containers/volumes isolated).
+# ---------------------------------------------------------------------------
+name: uccdesk
+
+services:
+  # ------------------------------------------------------------------
+  # MySQL 8.4 LTS — NOT exposed to the host by default.
+  # Backend reaches it via mysql:3306 on the internal app-network.
+  # ------------------------------------------------------------------
+  mysql:
+    image: mysql:8.4
+    container_name: uccdesk-mysql
+    restart: unless-stopped
+    # utf8mb4 defaults + memory-conscious InnoDB settings for small servers.
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+      - --innodb-buffer-pool-size=128M
+      - --innodb-log-buffer-size=16M
+      - --innodb-flush-log-at-trx-commit=2
+      - --max-connections=100
+      - --performance-schema=OFF
+      - --disable-log-bin
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}
+      MYSQL_DATABASE: ${MYSQL_DATABASE}
+      MYSQL_USER: ${MYSQL_USER}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD}
+    volumes:
+      # Persistent database data — survives container recreation.
+      - mysql_data:/var/lib/mysql
+      # One-time schema initialization (IF NOT EXISTS; never drops data).
+      - ./init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    networks:
+      - app-network
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-u", "root", "-p${MYSQL_ROOT_PASSWORD}"]
+      interval: 15s
+      timeout: 10s
+      retries: 20
+      start_period: 90s
+    # MySQL is intentionally NOT published to the host.
+    # To allow local admin access, uncomment and set MYSQL_HOST_PORT in .env:
+    #   MYSQL_HOST_PORT=3307   -> 127.0.0.1:3307 -> container 3306
+    # ports:
+    #   - "127.0.0.1:${MYSQL_HOST_PORT:-3307}:3306"
+
+  # ------------------------------------------------------------------
+  # Backend — Express.js + MySQL. Internal only (not published).
+  # ------------------------------------------------------------------
+  backend:
+    image: uccdesk/backend:latest
+    container_name: uccdesk-backend
+    restart: unless-stopped
+    build:
+      context: ../backend
+      dockerfile: Dockerfile
+    environment:
+      NODE_ENV: production
+      PORT: 5000
+      DB_HOST: ${DB_HOST:-mysql}
+      DB_PORT: ${DB_PORT:-3306}
+      DB_USER: ${DB_USER}
+      DB_PASSWORD: ${DB_PASSWORD}
+      DB_NAME: ${DB_NAME}
+      JWT_SECRET: ${JWT_SECRET}
+      WEBHOOK_SCHEDULER_ENABLED: "${WEBHOOK_SCHEDULER_ENABLED:-true}"
+      WEBHOOK_SCHEDULE_CRON: "${WEBHOOK_SCHEDULE_CRON:-0 22 * * *}"
+      WEBHOOK_SCHEDULE_TIMEZONE: "${WEBHOOK_SCHEDULE_TIMEZONE:-Asia/Kolkata}"
+    volumes:
+      # Persistent file uploads (Excel files stored by Multer).
+      - uploads:/app/uploads
+    depends_on:
+      mysql:
+        condition: service_healthy
+    networks:
+      - app-network
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch(\"http://127.0.0.1:5000/api/health\").then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 15s
+
+  # ------------------------------------------------------------------
+  # Frontend — React + Vite static assets served by Nginx.
+  # Nginx reverse-proxies /api -> backend:5000.
+  # Only publicly accessible application service.
+  # ------------------------------------------------------------------
+  frontend:
+    image: uccdesk/frontend:latest
+    container_name: uccdesk-frontend
+    restart: unless-stopped
+    build:
+      context: ../frontend
+      dockerfile: Dockerfile
+      args:
+        VITE_API_URL: ${VITE_API_URL:-/api}
+    ports:
+      - "${FRONTEND_PORT:-8085}:80"
+    depends_on:
+      backend:
+        condition: service_healthy
+    networks:
+      - app-network
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://127.0.0.1/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+
+networks:
+  # Internal application network — MySQL and backend are not reachable
+  # from outside this network except through the frontend.
+  app-network:
+    driver: bridge
+
+volumes:
+  mysql_data:
+  uploads:
